@@ -7,6 +7,7 @@ import { PlayIcon, TrophyIcon } from './Icons';
 interface DefeatOverlayProps {
   locale: Locale;
   winnerName?: string;
+  byForfeit?: boolean;
   onRetry?: () => void;
   onShowDetails?: () => void;
 }
@@ -24,6 +25,7 @@ interface EmberParticle {
 export const DefeatOverlay: React.FC<DefeatOverlayProps> = ({
   locale,
   winnerName,
+  byForfeit = false,
   onRetry,
   onShowDetails,
 }) => {
@@ -104,7 +106,9 @@ export const DefeatOverlay: React.FC<DefeatOverlayProps> = ({
 
         {/* Subtitle / Match summary */}
         <p className={styles.defeatSubtitle}>
-          {locale === 'ko'
+          {byForfeit
+            ? (locale === 'ko' ? '연결이 오래 끊겨 기권 처리되었습니다.' : 'You were disconnected for too long.')
+            : locale === 'ko'
             ? `${displayName}이(가) 먼저 퍼즐을 완성했습니다.`
             : `${displayName} completed the puzzle first.`}
         </p>

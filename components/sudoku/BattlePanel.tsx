@@ -38,6 +38,7 @@ interface BattlePanelProps {
   opponentConnected?: boolean;
   onRoomInputChange: (val: string) => void;
   onBattleModeChange: (mode: BattleMode) => void;
+  onQuickMatch: () => void;
   onCreateRoom: () => void;
   onJoinRoom: () => void;
   onCopyRoomId: () => void;
@@ -113,6 +114,7 @@ export const BattlePanel: React.FC<BattlePanelProps> = ({
   opponentConnected = false,
   onRoomInputChange,
   onBattleModeChange,
+  onQuickMatch,
   onCreateRoom,
   onJoinRoom,
   onCopyRoomId,
@@ -124,7 +126,9 @@ export const BattlePanel: React.FC<BattlePanelProps> = ({
   onGoToBoard,
 }) => {
   const currentModeInfo = BATTLE_MODES.find((m) => m.id === battleMode) ?? BATTLE_MODES[1];
-  const canChangeMode = !sharedRoom || sharedRoom.role === 'host';
+  const roomSnapshot = sharedRoom?.snapshot;
+  const canChangeMode = !sharedRoom || (sharedRoom.role === 'host' && !roomSnapshot?.quickMatch &&
+    (roomSnapshot?.phase === 'lobby' || Boolean(roomSnapshot?.solved)));
   const tierInfo = getRankTierInfo(rankProfile?.rp ?? 150);
 
   const isAiWinner =
@@ -730,12 +734,13 @@ export const BattlePanel: React.FC<BattlePanelProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0, flex: 1 }}>
                   <span className={styles.badge} style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    #{sharedRoom.roomId}
+                    {sharedRoom.snapshot?.quickMatch ? (locale === 'ko' ? '랭크 대결' : 'Ranked') : `#${sharedRoom.roomId}`}
                   </span>
                   <button
                     type="button"
                     className={styles.btnSecondary}
                     style={{ padding: '4px 8px', fontSize: '0.72rem' }}
+                    hidden={sharedRoom.snapshot?.quickMatch}
                     onClick={onCopyRoomId}
                     title={locale === 'ko' ? '방 ID 복사' : 'Copy Room ID'}
                   >
@@ -748,6 +753,7 @@ export const BattlePanel: React.FC<BattlePanelProps> = ({
                     type="button"
                     className={styles.btnSecondary}
                     style={{ padding: '4px 8px', fontSize: '0.72rem' }}
+                    hidden={sharedRoom.snapshot?.quickMatch}
                     onClick={onCopyInviteLink}
                     title={locale === 'ko' ? '초대 링크 복사' : 'Copy Invite Link'}
                   >
@@ -843,16 +849,25 @@ export const BattlePanel: React.FC<BattlePanelProps> = ({
               <button
                 type="button"
                 className={styles.btnPrimary}
+                onClick={onQuickMatch}
+              >
+                {locale === 'ko' ? '빠른 매칭 · 1대1' : 'Quick match · 1v1'}
+              </button>
+              <small>{locale === 'ko' ? '같은 티어, 난이도와 배틀 설정의 상대를 찾습니다.' : 'Find a player with the same tier, difficulty and battle settings.'}</small>
+              <button
+                type="button"
+                className={styles.btnSecondary}
                 onClick={onCreateRoom}
               >
                 <SwordIcon size={14} color="currentColor" />
-                <span>{locale === 'ko' ? '대결 방 만들기' : 'Create 1v1 Room'}</span>
+                <span>{locale === 'ko' ? '친구 초대 방 만들기' : 'Create invite room'}</span>
               </button>
 
               <div className={styles.battleRoomInputRow}>
                 <input
                   type="text"
                   className={styles.roomInput}
+                  onKeyDown={(event) => { if (event.key === 'Enter' && roomInput.trim()) onJoinRoom(); }}
                   placeholder={locale === 'ko' ? '방 ID 또는 링크 입력' : 'Enter Room ID / Link'}
                   value={roomInput}
                   onChange={(e) => onRoomInputChange(e.target.value)}

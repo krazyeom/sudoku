@@ -1,5 +1,8 @@
 "use client";
 
+import League from './League';
+import AdBanner from './AdBanner';
+import DailyReminder from './DailyReminder';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import styles from './sudoku/sudoku.module.css';
 import {
@@ -31,7 +34,8 @@ import {
   getItemsForBattleMode,
   getRankTierInfo,
 } from './sudoku/types';
-import type { SharedRoomCellOccupancy, SharedRoomSnapshot, RoomRole, SharedRoomPhase } from '@/lib/shared-room';
+import { DuelActions, DuelHud, type LiveEmote } from './sudoku/DuelHud';
+import type { SharedRoomCellOccupancy, SharedRoomSnapshot, RoomRole, SharedRoomPhase, SkillId } from '@/lib/shared-room';
 import { soundEffects } from './sudoku/sound';
 import {
   createAiRival,
@@ -174,7 +178,18 @@ export default function SudokuGame() {
   const timerOriginRef = useRef<number | null>(null);
   const completionSavedRef = useRef(false);
   const copyToastTimerRef = useRef<number | null>(null);
-  const lastProcessedAttackTimestampRef = useRef<number>(0);
+  const lastAttackIdRef = useRef<number>(0);
+  const lastSnapshotSeqRef = useRef<number>(0);
+  const roundKeyRef = useRef<string>('');
+  const clockOffsetRef = useRef<number>(0);
+  const celebratedRef = useRef(false);
+  const [emotes, setEmotes] = useState<LiveEmote[]>([]);
+  // Moves shown locally but not yet confirmed; snapshots must not wipe them.
+  const pendingMovesRef = useRef<Map<string, { value: number | null }>>(new Map());
+  const moveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // Socket and polling callbacks outlive renders, so they always go through the latest handlers.
+  const liveRef = useRef({ handleBattleAttack, applySharedSnapshot, handleRoomGone, showEmote });
+  liveRef.current = { handleBattleAttack, applySharedSnapshot, handleRoomGone, showEmote };
   const localCompletedUnitsRef = useRef<Set<string>>(new Set());
   const comboCountRef = useRef<number>(0);
   const prevSharedMatchPhaseRef = useRef<SharedRoomPhase | null>(null);
@@ -188,7 +203,7 @@ export default function SudokuGame() {
   function triggerEasterEgg(type: 'konami' | 'jackpot') {
     if (type === 'konami') {
       if (soundEnabled) void soundEffects.playKonami();
-      setItems((prev) => ({ hint: prev.hint + 77, autoFill: prev.autoFill + 77 }));
+      setItems((prev) => ({ ...prev, hint: prev.hint + 77, autoFill: prev.autoFill + 77 }));
       handleSelectTheme('rainbow');
       setConfettiPieces(
         Array.from({ length: 120 }, (_, index) => ({
@@ -212,7 +227,7 @@ export default function SudokuGame() {
       });
     } else if (type === 'jackpot') {
       if (soundEnabled) void soundEffects.playJackpot();
-      setItems((prev) => ({ hint: prev.hint + 7, autoFill: prev.autoFill + 7 }));
+      setItems((prev) => ({ ...prev, hint: prev.hint + 7, autoFill: prev.autoFill + 7 }));
       setConfettiPieces(
         Array.from({ length: 77 }, (_, index) => ({
           left: Math.random() * 100,
@@ -311,7 +326,7 @@ export default function SudokuGame() {
         window.caches.delete('battle-sudoku-cache-v1').catch(() => {});
       }
       navigator.serviceWorker
-        .register('/sw.js?v=2')
+        .register('/sw.js?v=3')
         .then((reg) => {
           reg.update().catch(() => {});
         })
@@ -364,27 +379,21 @@ export default function SudokuGame() {
   const sharedMatchIsCountdown = sharedMatchPhase === 'countdown';
   const sharedMatchCountDownSeconds = useMemo(() => {
     if (!sharedRoom?.snapshot?.countdownEndsAt || !sharedMatchIsCountdown) return null;
-    return Math.max(0, Math.ceil((new Date(sharedRoom.snapshot.countdownEndsAt).getTime() - Date.now()) / 1000));
+    return Math.max(0, Math.ceil((new Date(sharedRoom.snapshot.countdownEndsAt).getTime() - Date.now() - clockOffsetRef.current) / 1000));
   }, [sharedRoom?.snapshot?.countdownEndsAt, sharedMatchIsCountdown, sharedCountdownTick]);
 
   const sharedRoomIsActive = Boolean(sharedRoom);
   const sharedMatchGateActive = sharedRoomIsActive && !sharedMatchIsPlaying;
+  const isSpectator = sharedMatchIsPlaying && sharedRoom?.role === 'spectator';
+  const sharedMatchIsLive = sharedMatchIsPlaying && !sharedRoom?.snapshot?.solved;
   const sharedBattleMiniMapGrid = sharedRoom?.snapshot?.occupancy ?? createEmptyOwnershipGrid();
 
   const opponentParticipant = useMemo(() => {
     if (!sharedRoom?.snapshot?.participants) return null;
-    return sharedRoom.snapshot.participants.find((p) => p.id !== sharedRoom.participantId) ?? null;
+    return sharedRoom.snapshot.participants.find((p) => p.id !== sharedRoom.participantId && p.role !== 'spectator') ?? null;
   }, [sharedRoom?.snapshot?.participants, sharedRoom?.participantId]);
 
-  const opponentConnected = useMemo(() => {
-    if (!opponentParticipant) return false;
-    if (opponentParticipant.connected) return true;
-    if (opponentParticipant.lastSeenAt) {
-      const diff = Date.now() - new Date(opponentParticipant.lastSeenAt).getTime();
-      return diff < 8000;
-    }
-    return false;
-  }, [opponentParticipant]);
+  const opponentConnected = Boolean(opponentParticipant?.connected);
 
   const aiMinimap = useMemo(() => {
     if (gameMode !== 'vs_ai') return createEmptyOwnershipGrid();
@@ -453,11 +462,37 @@ export default function SudokuGame() {
     setTimerRunning(true);
   }
 
-  function handleBattleAttack(attack: RoomAttack, viewerId: string) {
-    if (!attack || attack.timestamp <= lastProcessedAttackTimestampRef.current) {
-      return;
+  function showEmote(fromSelf: boolean, emote: number) {
+    const next = { key: Date.now() + Math.random(), fromSelf, emote };
+    setEmotes((cur) => [...cur.filter((e) => e.fromSelf !== fromSelf), next]);
+    window.setTimeout(() => setEmotes((cur) => cur.filter((e) => e.key !== next.key)), 2400);
+  }
+
+  function showCombo(combo: number, online: boolean) {
+    triggerHaptic('success');
+    if (soundEnabled) void soundEffects.playCombo(combo);
+    setBattleToast({
+      id: `combo-${Date.now()}`,
+      type: 'combo',
+      title: locale === 'ko' ? `⚡ ${combo}연속 스피드 콤보!` : `⚡ ${combo}x Speed Combo!`,
+      subtitle:
+        battleMode !== 'off' && (combo === 3 || (combo > 3 && !online))
+          ? (locale === 'ko' ? '초고속 연타! 기습 공격 발사 및 방어 쉴드 +1 충전!' : 'Super streak! Blitz attack launched & +1 Shield charged!')
+          : (locale === 'ko' ? '빠른 정답 행진! 기세를 이어가세요!' : 'Fast streak! Keep up the momentum!'),
+      timestamp: Date.now(),
+    });
+  }
+
+  // ageMs: how long ago the server launched it. AI attacks carry no id and are always fresh.
+  function handleBattleAttack(attack: RoomAttack, viewerId: string, ageMs = 0) {
+    if (!attack) return;
+    if (attack.id !== undefined) {
+      if (attack.id <= lastAttackIdRef.current) return;
+      lastAttackIdRef.current = attack.id;
+      // Already over, e.g. after a page reload.
+      if (ageMs >= attack.durationMs) return;
+      if (attack.attackerId !== viewerId && attack.targetId !== viewerId) return;
     }
-    lastProcessedAttackTimestampRef.current = attack.timestamp;
 
     const isAttacker = attack.attackerId === viewerId;
 
@@ -474,17 +509,22 @@ export default function SudokuGame() {
       setBattleToast({
         id: `attack-${attack.timestamp}`,
         type: 'attack_launched',
-        title: locale === 'ko' ? '⚡ 공격 성공!' : '⚡ Attack Launched!',
-        subtitle:
-          locale === 'ko'
+        title: attack.blocked
+          ? (locale === 'ko' ? '🛡️ 공격이 막혔습니다' : '🛡️ Attack Blocked')
+          : (locale === 'ko' ? '⚡ 공격 성공!' : '⚡ Attack Launched!'),
+        subtitle: attack.blocked
+          ? (locale === 'ko' ? `상대의 쉴드가 [${attack.labelKo}]을(를) 막았습니다.` : `Rival's shield absorbed [${attack.labelEn}].`)
+          : locale === 'ko'
             ? `상대에게 [${attack.labelKo}] 발동!`
             : `Inflicted [${attack.labelEn}]!`,
         timestamp: attack.timestamp,
       });
     } else {
       // Check if player has an active shield to deflect incoming debuff
-      if (items.shield && items.shield > 0) {
-        setItems((prev) => ({ ...prev, shield: Math.max(0, (prev.shield || 1) - 1) }));
+      // Online shields are tracked by the server; the AI duel uses the local item.
+      const online = attack.id !== undefined;
+      if (online ? attack.blocked : (items.shield ?? 0) > 0) {
+        if (!online) setItems((prev) => ({ ...prev, shield: Math.max(0, (prev.shield || 1) - 1) }));
         triggerHaptic('victory');
         if (soundEnabled) {
           void soundEffects.playBoxClear();
@@ -510,7 +550,7 @@ export default function SudokuGame() {
       }
       setActiveDebuff({
         type: attack.debuffType,
-        endsAt: Date.now() + attack.durationMs,
+        endsAt: Date.now() + attack.durationMs - ageMs,
         label: locale === 'ko' ? attack.labelKo : attack.labelEn,
         attackerId: attack.attackerId,
       });
@@ -720,8 +760,7 @@ export default function SudokuGame() {
   }
 
   // Shared Room Communication
-  async function sendSharedMessage(payload: Record<string, unknown>) {
-    if (typeof window === 'undefined') return null;
+  async function postSharedMessage(payload: Record<string, unknown>) {
     try {
       const response = await fetch('/api/shared-room', {
         method: 'POST',
@@ -729,29 +768,145 @@ export default function SudokuGame() {
         body: JSON.stringify(payload),
       });
       const data = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(data?.message ?? 'Request failed');
-      return data;
+      if (response.ok && data) return { data, error: null, retry: false };
+      // 5xx includes the service worker's offline reply.
+      return { data: null, error: String(data?.message ?? 'Request failed'), retry: response.status >= 500 };
     } catch {
-      setMessage(locale === 'ko' ? '방 동기화에 실패했습니다.' : 'Failed to sync with room.');
-      return null;
+      return { data: null, error: 'Network error', retry: true };
     }
   }
 
+  function describeRoomError(error: string) {
+    const messages: Record<string, [string, string]> = {
+      'Room not found': ['방을 찾을 수 없습니다. 방이 종료되었거나 서버가 재시작되었습니다.', 'Room not found. It may have closed.'],
+      'Quick match is private': ['참가할 수 없는 랭크 대결입니다.', 'This ranked duel is private.'],
+      'Match in progress': ['대결 중에는 변경할 수 없습니다.', 'Not available during a match.'],
+      'Ranked rules are fixed': ['랭크 대결의 규칙은 변경할 수 없습니다.', 'Ranked rules cannot be changed.'],
+      'Host only': ['방장만 변경할 수 있습니다.', 'Only the host can do that.'],
+      'Not enough energy': ['에너지가 부족합니다.', 'Not enough energy.'],
+      'Opponent is immune': ['상대가 잠시 빙결 면역 상태입니다.', 'Rival is briefly immune to freeze.'],
+      'Shield is full': ['쉴드가 가득 찼습니다.', 'Shields are full.'],
+      'Room already solved': ['이미 끝난 대결입니다.', 'This match is over.'],
+    };
+    const known = messages[error] ?? ['방 동기화에 실패했습니다.', 'Failed to sync with room.'];
+    return known[locale === 'ko' ? 0 : 1];
+  }
+
+  async function sendSharedMessage(payload: Record<string, unknown>) {
+    const { data, error } = await postSharedMessage(payload);
+    if (error) {
+      setMessage(describeRoomError(error));
+      if (error !== 'Too fast') flashToast(describeRoomError(error));
+    }
+    return data;
+  }
+
+  async function roomAction(type: string, extra: Record<string, unknown> = {}) {
+    const room = sharedRoomRef.current;
+    if (!room) return;
+    const data = await sendSharedMessage({ type, roomId: room.roomId, participantId: room.participantId, ...extra });
+    if (data?.snapshot && sharedRoomRef.current?.roomId === room.roomId) {
+      liveRef.current.applySharedSnapshot(data.snapshot, room.participantId);
+    }
+  }
+
+  // Moves are sent one at a time so they reach the server in the order they were played,
+  // and retried through short network drops.
+  function sendMove(row: number, col: number, value: number | null) {
+    const room = sharedRoomRef.current;
+    if (!room) return;
+    const round = roundKeyRef.current;
+    const key = `${row}-${col}`;
+    const move = { value };
+    pendingMovesRef.current.set(key, move);
+    const isCurrent = () => sharedRoomRef.current?.roomId === room.roomId && roundKeyRef.current === round;
+
+    moveQueueRef.current = moveQueueRef.current.then(async () => {
+      // A newer entry for this cell supersedes this one.
+      if (!isCurrent() || pendingMovesRef.current.get(key) !== move) return;
+      const payload = { type: 'move', roomId: room.roomId, participantId: room.participantId, row, col, value };
+      let result = await postSharedMessage(payload);
+      for (let attempt = 0; result.retry && attempt < 15 && isCurrent(); attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 1000));
+        result = await postSharedMessage(payload);
+      }
+      if (!isCurrent()) return;
+      if (pendingMovesRef.current.get(key) === move) pendingMovesRef.current.delete(key);
+      if (!result.data) {
+        flashToast(describeRoomError(result.error ?? ''));
+        void pollSharedRoom(room.roomId, room.participantId);
+        return;
+      }
+      const { event, snapshot } = result.data;
+      if (event?.combo >= 2) showCombo(event.combo, true);
+      if (event?.correct === false) {
+        triggerHaptic('error');
+        if (soundEnabled) void soundEffects.playMistake(1);
+        flashToast(locale === 'ko' ? '⚠️ 올바른 숫자가 아닙니다.' : '⚠️ Incorrect number.');
+      }
+      if (event?.attack) liveRef.current.handleBattleAttack(event.attack, room.participantId);
+      if (snapshot) liveRef.current.applySharedSnapshot(snapshot, room.participantId);
+    });
+  }
+
+  // Clears everything that belongs to the previous puzzle when a new round starts.
+  function beginSharedRound(snapshot: SharedRoomSnapshot) {
+    pendingMovesRef.current.clear();
+    setNotes(createEmptyNotesGrid());
+    setHistory([]);
+    setSelected(null);
+    setNoteMode(false);
+    setActiveDebuff(null);
+    setBattleToast(null);
+    setShowCompleteModal(false);
+    setConfettiPieces([]);
+    setCompletionSummary(null);
+    setSharedCompletionSummary(null);
+    comboCountRef.current = 0;
+    localCompletedUnitsRef.current.clear();
+    const elapsedMs = snapshot.startedAt ? Math.max(0, snapshot.serverNow - Date.parse(snapshot.startedAt)) : 0;
+    timerOriginRef.current = Date.now() - elapsedMs;
+    setElapsedSeconds(Math.floor(elapsedMs / 1000));
+    setTimerRunning(!snapshot.solved);
+  }
+
   function applySharedSnapshot(snapshot: SharedRoomSnapshot, participantId?: string | null) {
+    // HTTP replies and socket pushes can arrive out of order.
+    if (snapshot.seq <= lastSnapshotSeqRef.current) return;
+    lastSnapshotSeqRef.current = snapshot.seq;
+    clockOffsetRef.current = snapshot.serverNow - Date.now();
     const viewerId = participantId ?? sharedRoom?.participantId ?? null;
     let nextPuzzle: Puzzle | null = null;
     let nextBoard: Grid | null = null;
     let nextOccupancy: SharedRoomCellOccupancy[][] = createEmptyOwnershipGrid();
 
-    if (snapshot.phase === 'playing' && snapshot.puzzle && snapshot.solution && snapshot.board && snapshot.occupancy) {
+    if (snapshot.phase === 'playing' && snapshot.puzzle && snapshot.board && snapshot.occupancy) {
       nextPuzzle = {
         puzzle: snapshot.puzzle,
-        solution: snapshot.solution,
+        // Hidden by the server until the match is over.
+        solution: snapshot.solution ?? Array.from({ length: 9 }, () => Array(9).fill(null)),
         clueCount: snapshot.clueCount,
         difficulty: snapshot.difficulty,
       };
-      nextBoard = snapshot.board;
+      const round = `${snapshot.roomId}:${snapshot.startedAt}`;
+      if (roundKeyRef.current !== round) {
+        roundKeyRef.current = round;
+        beginSharedRound(snapshot);
+      }
+      nextBoard = cloneGrid(snapshot.board);
+      if (!snapshot.solved) {
+        const merged = nextBoard;
+        pendingMovesRef.current.forEach((move, key) => {
+          const [r, c] = key.split('-').map(Number);
+          merged[r][c] = move.value;
+        });
+      }
       nextOccupancy = snapshot.occupancy;
+    } else {
+      setTimerRunning(false);
+      setElapsedSeconds(0);
+      setShowCompleteModal(false);
+      setActiveDebuff(null);
     }
 
     setDifficulty(snapshot.difficulty);
@@ -766,7 +921,7 @@ export default function SudokuGame() {
     setHintPreview(null);
 
     if (snapshot.lastAttack && viewerId) {
-      handleBattleAttack(snapshot.lastAttack, viewerId);
+      handleBattleAttack(snapshot.lastAttack, viewerId, snapshot.serverNow - snapshot.lastAttack.timestamp);
     }
 
     if (snapshot.solved) {
@@ -779,11 +934,13 @@ export default function SudokuGame() {
               completedAt: snapshot.completedAt,
               completedBy: snapshot.completedBy,
               completedByRole: snapshot.completedByRole,
+              finishReason: snapshot.finishReason,
             }
           : null
       );
       setCompletionSummary(null);
-      completionSavedRef.current = true;
+    } else {
+      setSharedCompletionSummary(null);
     }
 
     setSharedRoom((current) =>
@@ -815,8 +972,15 @@ export default function SudokuGame() {
         const role = snapshot.completedByRole;
         const roleNameKo = role === 'host' ? '방장' : role === 'guest' ? '도전자' : '상대방';
         const roleParticleKo = role === 'host' ? '이' : '가';
+        const walkover = snapshot.finishReason !== 'solved';
         setMessage(
-          locale === 'ko'
+          snapshot.viewerRole === 'spectator'
+            ? (locale === 'ko' ? `🏁 대결 종료! ${roleNameKo}${roleParticleKo} 승리했습니다.` : `🏁 Match over! ${role === 'host' ? 'Host' : 'Guest'} wins.`)
+            : walkover
+            ? isWinner
+              ? (locale === 'ko' ? '🏆 승리! 상대가 대결을 포기했습니다.' : '🏆 Victory! Your rival gave up the match.')
+              : (locale === 'ko' ? '💀 패배… 연결이 끊겨 기권 처리되었습니다.' : '💀 Defeated… you were disconnected for too long.')
+            : locale === 'ko'
             ? isWinner
               ? '🏆 승리! 상대를 제치고 먼저 퍼즐을 풀었습니다!'
               : `💀 패배… ${roleNameKo}${roleParticleKo} 먼저 퍼즐을 완료했습니다.`
@@ -905,7 +1069,7 @@ export default function SudokuGame() {
       const ws = new WebSocket(wsUrl);
       socketRef.current = ws;
 
-      let lastPongTime = Date.now();
+      let unansweredSince: number | null = null;
 
       ws.onopen = () => {
         setWsConnected(true);
@@ -922,11 +1086,15 @@ export default function SudokuGame() {
         stopSharedPing();
         pingIntervalRef.current = window.setInterval(() => {
           if (ws.readyState === WebSocket.OPEN) {
-            if (Date.now() - lastPongTime > 9000) {
-              try { ws.close(); } catch {}
-              scheduleReconnect(roomId, participantId);
+            // Measured from the unanswered ping: background tabs run this timer only once a minute.
+            if (unansweredSince !== null) {
+              if (Date.now() - unansweredSince > 9000) {
+                try { ws.close(); } catch {}
+                scheduleReconnect(roomId, participantId);
+              }
               return;
             }
+            unansweredSince = Date.now();
             ws.send(JSON.stringify({ type: 'ping', timestamp: Date.now() }));
           }
         }, 3200);
@@ -936,17 +1104,19 @@ export default function SudokuGame() {
         try {
           const data = JSON.parse(String(event.data));
           if (data.type === 'pong') {
-            lastPongTime = Date.now();
+            unansweredSince = null;
             if (typeof data.timestamp === 'number') {
               const latency = Math.max(1, Date.now() - data.timestamp);
               setPingLatency(latency);
             }
           } else if (data.type === 'battle_attack' && data.attack) {
-            handleBattleAttack(data.attack, participantId);
-          } else if (data.type === 'battle_mode_changed' && data.battleMode) {
-            setBattleModeState(data.battleMode);
+            liveRef.current.handleBattleAttack(data.attack, participantId);
+          } else if (data.type === 'emote') {
+            liveRef.current.showEmote(data.from === participantId, data.emote);
+          } else if (data.type === 'error' && ['Room not found', 'Quick match is private'].includes(data.message)) {
+            liveRef.current.handleRoomGone(roomId, data.message);
           } else if (data.snapshot) {
-            applySharedSnapshot(data.snapshot, participantId);
+            liveRef.current.applySharedSnapshot(data.snapshot, participantId);
           }
         } catch {
           // ignore
@@ -975,13 +1145,16 @@ export default function SudokuGame() {
     const query = new URLSearchParams({ roomId, participantId });
     try {
       const res = await fetch(`/api/shared-room?${query.toString()}`);
+      if (sharedRoomRef.current?.roomId !== roomId) return;
+      if (res.status === 404) {
+        liveRef.current.handleRoomGone(roomId, 'Room not found');
+        return;
+      }
       if (!res.ok) return;
       const data = await res.json().catch(() => null);
-      if (data?.lastAttack) {
-        handleBattleAttack(data.lastAttack, participantId);
-      }
+      if (sharedRoomRef.current?.roomId !== roomId) return;
       if (data?.snapshot) {
-        applySharedSnapshot(data.snapshot, participantId);
+        liveRef.current.applySharedSnapshot(data.snapshot, participantId);
       }
     } catch {
       // ignore
@@ -992,15 +1165,100 @@ export default function SudokuGame() {
     stopSharedRoomPolling();
     void pollSharedRoom(roomId, participantId);
     sharedRoomPollRef.current = window.setInterval(() => {
-      void pollSharedRoom(roomId, participantId);
-    }, 1000);
+      if (socketRef.current?.readyState !== WebSocket.OPEN) void pollSharedRoom(roomId, participantId);
+    }, 1500);
+  }
+
+  const connectionVersion = useRef(0);
+
+  function quickMatch() {
+    connectSharedRoom(`room-${Math.random().toString(36).slice(2, 9)}`, difficulty, 'host', battleMode, true);
+  }
+
+  function resetSharedSession() {
+    lastAttackIdRef.current = 0;
+    lastSnapshotSeqRef.current = 0;
+    roundKeyRef.current = '';
+    pendingMovesRef.current.clear();
+    moveQueueRef.current = Promise.resolve();
+    setActiveDebuff(null);
+    setBattleToast(null);
+    setEmotes([]);
+  }
+
+  function clearRoomFromUrl() {
+    const nextUrl = new URL(window.location.href);
+    nextUrl.searchParams.delete('room');
+    window.history.replaceState(null, '', nextUrl.toString());
+  }
+
+  // Puts the player's own saved puzzle back after a duel. Returns the puzzle now on the board.
+  function restoreLocalGame(): Puzzle {
+    let saved: Partial<SavedGame> = {};
+    try {
+      saved = JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? '{}') ?? {};
+    } catch { /* start fresh */ }
+    const savedPuzzle = normalizeGrid(saved.puzzle);
+    const savedSolution = normalizeGrid(saved.solution);
+    const savedBoard = normalizeGrid(saved.board);
+    const usable = savedPuzzle && savedSolution && savedBoard && !saved.solved;
+    const savedDifficulty: Difficulty = saved.difficulty === 'easy' || saved.difficulty === 'hard' ? saved.difficulty : 'medium';
+    const next: Puzzle = usable
+      ? { puzzle: savedPuzzle, solution: savedSolution, difficulty: savedDifficulty, clueCount: savedPuzzle.flat().filter((cell) => cell !== null).length }
+      : generatePuzzle(difficulty);
+
+    setPuzzle(next);
+    setDifficulty(next.difficulty);
+    setBoard(usable ? savedBoard : cloneGrid(next.puzzle));
+    setNotes((usable && normalizeNotesGrid(saved.notes)) || createEmptyNotesGrid());
+    setHistory(usable ? normalizeHistory(saved.history) : []);
+    setElapsedSeconds(usable && Number.isFinite(saved.elapsedSeconds) ? Math.max(0, Math.floor(saved.elapsedSeconds!)) : 0);
+    setTimerRunning(false);
+    setOwnership(ownershipFromPuzzle(next.puzzle));
+    setAiRival(createAiRival(next.puzzle));
+    setSelected(null);
+    setChecks([]);
+    setSolved(false);
+    setShowCompleteModal(false);
+    setConfettiPieces([]);
+    setCompletionSummary(null);
+    setSharedCompletionSummary(null);
+    completionSavedRef.current = false;
+    comboCountRef.current = 0;
+    localCompletedUnitsRef.current.clear();
+    return next;
+  }
+
+  function closeSharedSession(): Puzzle {
+    connectionVersion.current++;
+    stopSharedRoomPolling();
+    closeSharedWebSocket();
+    setSharedRoom(null);
+    sharedRoomRef.current = null;
+    resetSharedSession();
+    clearRoomFromUrl();
+    return restoreLocalGame();
+  }
+
+  function handleRoomGone(roomId: string, reason: string) {
+    if (sharedRoomRef.current?.roomId !== roomId) return;
+    closeSharedSession();
+    flashToast(describeRoomError(reason));
+    setMessage(describeRoomError(reason));
+  }
+
+  // Leaving a live duel counts as a loss, so ask first.
+  function confirmLeaveDuel() {
+    if (!sharedRoom || !sharedMatchIsLive || sharedRoom.role === 'spectator') return true;
+    return window.confirm(locale === 'ko' ? '지금 나가면 기권패로 처리됩니다. 나가시겠습니까?' : 'Leaving now counts as a loss. Leave anyway?');
   }
 
   function connectSharedRoom(
     roomId: string,
     seedDifficulty?: Difficulty,
     initialRole: RoomRole = 'spectator',
-    seedBattleMode: BattleMode = battleMode
+    seedBattleMode: BattleMode = battleMode,
+    match = false
   ) {
     if (typeof window === 'undefined') return;
     if (!isOnline) {
@@ -1014,6 +1272,7 @@ export default function SudokuGame() {
     stopSharedRoomPolling();
     closeSharedWebSocket();
     setGameMode('online');
+    resetSharedSession();
 
     const participantKey = `${ROOM_TOKEN_PREFIX}${roomId}`;
     const participantId = window.localStorage.getItem(participantKey) ?? makeClientId('p');
@@ -1028,7 +1287,8 @@ export default function SudokuGame() {
       battleMode: seedBattleMode,
     });
 
-    const action = seedDifficulty ? 'create_room' : 'join_room';
+    const version = ++connectionVersion.current;
+    const action = match ? 'quick_match' : seedDifficulty ? 'create_room' : 'join_room';
     void sendSharedMessage({
       type: action,
       roomId,
@@ -1036,8 +1296,19 @@ export default function SudokuGame() {
       difficulty: seedDifficulty,
       battleMode: seedBattleMode,
     }).then((payload) => {
-      if (!payload) return;
-      if (payload.roomId) {
+      if (version !== connectionVersion.current) return;
+      if (!payload?.roomId) {
+        setSharedRoom(null);
+        clearRoomFromUrl();
+        return;
+      }
+      if (payload.roomId !== roomId) {
+        window.localStorage.removeItem(participantKey);
+        roomId = payload.roomId;
+        window.localStorage.setItem(`${ROOM_TOKEN_PREFIX}${roomId}`, participantId);
+        setSharedRoom(current => current && { ...current, roomId });
+      }
+      {
         const nextUrl = new URL(window.location.href);
         nextUrl.searchParams.set('room', payload.roomId);
         window.history.replaceState(null, '', nextUrl.toString());
@@ -1052,6 +1323,10 @@ export default function SudokuGame() {
   }
 
   function handleBattleModeChange(nextMode: BattleMode) {
+    if (sharedRoom) {
+      void roomAction('set_battle_mode', { battleMode: nextMode });
+      return;
+    }
     setBattleModeState(nextMode);
     const updatedItems = getItemsForBattleMode(nextMode);
     setItems(updatedItems);
@@ -1060,50 +1335,25 @@ export default function SudokuGame() {
         ? `[${nextMode.toUpperCase()}] 모드: 힌트 ${updatedItems.hint}개, 자동완성 ${updatedItems.autoFill}개 지급`
         : `[${nextMode.toUpperCase()}]: ${updatedItems.hint} hints, ${updatedItems.autoFill} auto-fills granted`
     );
-    if (sharedRoom) {
-      if (sharedRoom.role !== 'host') {
-        flashToast(locale === 'ko' ? '방장만 배틀 모드를 변경할 수 있습니다.' : 'Only the host can change battle mode.');
-        return;
-      }
-      if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
-        socketRef.current.send(
-          JSON.stringify({
-            type: 'set_battle_mode',
-            battleMode: nextMode,
-          })
-        );
-      }
-      void sendSharedMessage({
-        type: 'set_battle_mode',
-        roomId: sharedRoom.roomId,
-        participantId: sharedRoom.participantId,
-        battleMode: nextMode,
-      });
-    }
   }
 
-  function disconnectSharedRoom() {
-    stopSharedRoomPolling();
-    closeSharedWebSocket();
+  function disconnectSharedRoom(): Puzzle {
     if (sharedRoom) {
-      void sendSharedMessage({ type: 'leave_room', roomId: sharedRoom.roomId, participantId: sharedRoom.participantId });
+      void postSharedMessage({ type: 'leave_room', roomId: sharedRoom.roomId, participantId: sharedRoom.participantId });
     }
-    setSharedRoom(null);
-    setActiveDebuff(null);
-    setBattleToast(null);
-    setOwnership(ownershipFromPuzzle(puzzle.puzzle));
-    const nextUrl = new URL(window.location.href);
-    nextUrl.searchParams.delete('room');
-    window.history.replaceState(null, '', nextUrl.toString());
+    const next = closeSharedSession();
     setMessage(locale === 'ko' ? '방에서 퇴장했습니다.' : 'Left the room.');
+    return next;
   }
 
   function handleGameModeChange(nextMode: GameMode) {
     if (nextMode === gameMode) return;
 
     // Disconnect from shared room cleanly when leaving online mode
+    if (!confirmLeaveDuel()) return;
+    let currentPuzzle = puzzle;
     if (sharedRoom && nextMode !== 'online') {
-      disconnectSharedRoom();
+      currentPuzzle = disconnectSharedRoom();
     }
 
     // Reset battle debuffs and toasts
@@ -1113,7 +1363,7 @@ export default function SudokuGame() {
     setGameMode(nextMode);
 
     if (nextMode === 'vs_ai') {
-      setAiRival(createAiRival(puzzle.puzzle));
+      setAiRival(createAiRival(currentPuzzle.puzzle));
       flashToast(
         locale === 'ko'
           ? '🤖 알파도쿠 AI 대결 모드로 전환되었습니다.'
@@ -1191,6 +1441,7 @@ export default function SudokuGame() {
             clueCount: savedPuzzle.flat().filter((cell) => cell !== null).length,
             difficulty: restDiff,
           });
+          setAiRival(createAiRival(savedPuzzle));
           setBoard(savedBoard);
           setNotes(savedNotes);
           setHistory(savedHistory);
@@ -1200,10 +1451,13 @@ export default function SudokuGame() {
           setItems({
             hint: Number.isInteger(saved.items?.hint) ? Math.max(0, saved.items!.hint) : 3,
             autoFill: Number.isInteger(saved.items?.autoFill) ? Math.max(0, saved.items!.autoFill) : 1,
+            shield: Number.isInteger(saved.items?.shield) ? Math.max(0, saved.items!.shield!) : 1,
           });
           setElapsedSeconds(Number.isFinite(saved.elapsedSeconds) ? Math.max(0, Math.floor(saved.elapsedSeconds!)) : 0);
           setTimerRunning(Boolean(saved.timerRunning));
           setSolved(Boolean(saved.solved));
+          // Already recorded before the reload.
+          completionSavedRef.current = Boolean(saved.solved);
         }
       }
 
@@ -1218,7 +1472,8 @@ export default function SudokuGame() {
 
   // Save to LocalStorage
   useEffect(() => {
-    if (!hydrated) return;
+    // An online duel must not overwrite the player's own puzzle.
+    if (!hydrated || sharedRoom) return;
     const payload: SavedGame = {
       difficulty,
       puzzle: puzzle.puzzle,
@@ -1235,7 +1490,11 @@ export default function SudokuGame() {
       timerRunning,
       solved,
     };
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    if (gameMode === 'daily') {
+      window.localStorage.setItem('sudoku_daily_progress', JSON.stringify({ ...payload, date: getTodayDateString() }));
+    } else {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    }
   }, [hydrated, difficulty, puzzle, board, notes, history, selected, noteMode, soundEnabled, items, locale, elapsedSeconds, timerRunning, solved]);
 
   useEffect(() => {
@@ -1243,10 +1502,15 @@ export default function SudokuGame() {
     window.localStorage.setItem(RECORDS_KEY, JSON.stringify(records));
   }, [hydrated, records]);
 
+  const [premium,setPremium] = useState<boolean>();
   // URL room check
   useEffect(() => {
     if (!hydrated || typeof window === 'undefined') return;
     const roomParam = new URLSearchParams(window.location.search).get('room');
+    if (!roomParam && new URLSearchParams(location.search).get('daily') === '1') {
+      window.history.replaceState(null,'',location.pathname);
+      startDailyChallenge();
+    }
     if (roomParam) {
       connectSharedRoom(roomParam, undefined, 'spectator');
     }
@@ -1323,8 +1587,16 @@ export default function SudokuGame() {
 
   // Solved event
   useEffect(() => {
-    if (!solved) return;
+    if (!solved) {
+      celebratedRef.current = false;
+      return;
+    }
+    // Runs again on every later room update; the result must be announced only once.
+    if (celebratedRef.current) return;
+    celebratedRef.current = true;
     setTimerRunning(false);
+    setActiveDebuff(null);
+    if (sharedRoom?.role === 'spectator') return;
 
     const isViewerWinner =
       gameMode === 'vs_ai'
@@ -1401,7 +1673,8 @@ export default function SudokuGame() {
         const today = getTodayDateString();
         const prevStreak = dailyState.currentStreak;
         const alreadySolvedToday = dailyState.lastSolvedDate === today;
-        const newStreak = alreadySolvedToday ? prevStreak : prevStreak + 1;
+        const consecutive = dailyState.lastSolvedDate && Date.parse(today) - Date.parse(dailyState.lastSolvedDate) === 86400000;
+        const newStreak = alreadySolvedToday ? prevStreak : consecutive ? prevStreak + 1 : 1;
         const nextDailyState: DailyChallengeState = {
           currentStreak: newStreak,
           bestStreak: Math.max(dailyState.bestStreak, newStreak),
@@ -1444,6 +1717,7 @@ export default function SudokuGame() {
       setMessage(locale === 'ko' ? '대결이 시작될 때까지 기다려 주세요.' : 'Please wait for the match to start.');
       return;
     }
+    if (isSpectator) return;
     if (Date.now() < mistakeCooldownUntil) {
       const remainSec = Math.ceil((mistakeCooldownUntil - Date.now()) / 1000);
       flashToast(
@@ -1499,6 +1773,7 @@ export default function SudokuGame() {
       setNotes(nextNotes);
       setHistory((cur) => [...cur, captureSnapshot()].slice(-30));
       if (soundEnabled) void soundEffects.playNote();
+      if (sharedRoom) sendMove(row, col, null);
       return;
     }
 
@@ -1516,6 +1791,14 @@ export default function SudokuGame() {
     setHistory((cur) => [...cur, captureSnapshot()].slice(-30));
     setChecks([]);
     setHintPreview(null);
+
+    if (sharedRoom) {
+      // The server judges the move; combo and mistake feedback arrive with its reply.
+      triggerHaptic('input');
+      if (soundEnabled) void soundEffects.playInput(value);
+      sendMove(row, col, value);
+      return;
+    }
 
     const isCorrect = value === puzzle.solution[row][col];
     const isEasy = difficulty === 'easy';
@@ -1541,18 +1824,7 @@ export default function SudokuGame() {
       }
 
       if (currentCombo >= 2) {
-        triggerHaptic('success');
-        if (soundEnabled) void soundEffects.playCombo(currentCombo);
-        setBattleToast({
-          id: `combo-${Date.now()}`,
-          type: 'combo',
-          title: locale === 'ko' ? `⚡ ${currentCombo}연속 스피드 콤보!` : `⚡ ${currentCombo}x Speed Combo!`,
-          subtitle:
-            currentCombo >= 3
-              ? (locale === 'ko' ? '초고속 연타! 기습 공격 발사 및 방어 쉴드 +1 충전!' : 'Super streak! Blitz attack launched & +1 Shield charged!')
-              : (locale === 'ko' ? '빠른 정답 행진! 기세를 이어가세요!' : 'Fast streak! Keep up the momentum!'),
-          timestamp: Date.now(),
-        });
+        showCombo(currentCombo, false);
       } else {
         triggerHaptic('input');
         if (soundEnabled) {
@@ -1583,37 +1855,21 @@ export default function SudokuGame() {
       }
     }
 
-    if (sharedRoom) {
-      void sendSharedMessage({
-        type: 'move',
-        roomId: sharedRoom.roomId,
-        participantId: sharedRoom.participantId,
-        row,
-        col,
-        value,
-        combo: currentCombo,
-      }).then((payload) => {
-        if (payload?.event?.attack) {
-          handleBattleAttack(payload.event.attack, sharedRoom.participantId);
-        }
+    checkLocalUnitCompletion(row, col, nextBoard);
+    if (gameMode === 'vs_ai' && currentCombo >= 3 && battleMode !== 'off') {
+      const duration = battleMode === 'hard' ? 3200 : 2500;
+      setAiRival((cur) => applyDebuffToAi(cur, duration));
+      if (soundEnabled) void soundEffects.playAttackLaunch();
+      setBattleToast({
+        id: `player-combo-ai-${Date.now()}`,
+        type: 'attack_launched',
+        title: locale === 'ko' ? '⚡ 콤보 기습 공격!' : '⚡ Combo Blitz Strike!',
+        subtitle:
+          locale === 'ko'
+            ? `${currentCombo}연속 콤보로 알파도쿠 AI의 입력을 정지시켰습니다!`
+            : `Stunned Alphadoku AI with ${currentCombo}x combo!`,
+        timestamp: Date.now(),
       });
-    } else {
-      checkLocalUnitCompletion(row, col, nextBoard);
-      if (gameMode === 'vs_ai' && currentCombo >= 3 && battleMode !== 'off') {
-        const duration = battleMode === 'hard' ? 3200 : 2500;
-        setAiRival((cur) => applyDebuffToAi(cur, duration));
-        if (soundEnabled) void soundEffects.playAttackLaunch();
-        setBattleToast({
-          id: `player-combo-ai-${Date.now()}`,
-          type: 'attack_launched',
-          title: locale === 'ko' ? '⚡ 콤보 기습 공격!' : '⚡ Combo Blitz Strike!',
-          subtitle:
-            locale === 'ko'
-              ? `${currentCombo}연속 콤보로 알파도쿠 AI의 입력을 정지시켰습니다!`
-              : `Stunned Alphadoku AI with ${currentCombo}x combo!`,
-          timestamp: Date.now(),
-        });
-      }
     }
 
     if (boardMatchesSolution(nextBoard, puzzle.solution)) {
@@ -1622,7 +1878,7 @@ export default function SudokuGame() {
   }
 
   function clearCell() {
-    if (sharedMatchGateActive || !selected || solved || activeDebuff?.type === 'freeze') return;
+    if (sharedMatchGateActive || isSpectator || !selected || solved || activeDebuff?.type === 'freeze') return;
     const { row, col } = selected;
     if (fixedCells[row][col]) return;
 
@@ -1639,16 +1895,7 @@ export default function SudokuGame() {
 
     if (soundEnabled) void soundEffects.playErase();
 
-    if (sharedRoom) {
-      void sendSharedMessage({
-        type: 'move',
-        roomId: sharedRoom.roomId,
-        participantId: sharedRoom.participantId,
-        row,
-        col,
-        value: null,
-      });
-    }
+    if (sharedRoom) sendMove(row, col, null);
   }
 
   function handleFillAllCandidates() {
@@ -1662,23 +1909,38 @@ export default function SudokuGame() {
   function startDailyChallenge() {
     triggerHaptic('selection');
     const today = getTodayDateString();
+    if (!confirmLeaveDuel()) return;
+    if (sharedRoom) disconnectSharedRoom();
+    completionSavedRef.current = false;
+    setSharedCompletionSummary(null);
+    setCompletionSummary(null);
     const daily = generateDailyPuzzle(today);
+    setOwnership(ownershipFromPuzzle(daily.puzzle));
+    let progress: Partial<SavedGame> = {};
+    try {
+      const saved = JSON.parse(localStorage.getItem('sudoku_daily_progress') || 'null');
+      if (saved?.date === today && !saved.solved) progress = saved;
+    } catch { /* Start fresh if the saved progress cannot be read. */ }
     setGameMode('daily');
     setDifficulty(daily.difficulty);
     setPuzzle(daily);
-    setBoard(cloneGrid(daily.puzzle));
-    setNotes(createEmptyNotesGrid());
+    setBoard(normalizeGrid(progress.board) ?? cloneGrid(daily.puzzle));
+    setNotes(normalizeNotesGrid(progress.notes) ?? createEmptyNotesGrid());
     setHistory([]);
     setSelected(null);
     setChecks([]);
     setSolved(false);
     setShowCompleteModal(false);
-    setElapsedSeconds(0);
+    const resumedSeconds = typeof progress.elapsedSeconds === 'number' && Number.isSafeInteger(progress.elapsedSeconds)
+      ? Math.max(0, progress.elapsedSeconds) : 0;
+    // An already running interval survives switching puzzles and needs a new origin.
+    timerOriginRef.current = Date.now() - resumedSeconds * 1000;
+    setElapsedSeconds(resumedSeconds);
     setTimerRunning(true);
     setActivePanel('play');
     flashToast(
       locale === 'ko'
-        ? `📅 [${today}] 오늘의 데일리 챌린지를 시작합니다!`
+        ? `📅 [${today}] 오늘의 스도쿠를 시작합니다!`
         : `📅 [${today}] Daily Challenge Started!`
     );
   }
@@ -1720,23 +1982,16 @@ export default function SudokuGame() {
   }
 
   function resetGame(nextDifficulty: Difficulty = difficulty) {
-    localCompletedUnitsRef.current.clear();
-    setActiveDebuff(null);
-    setBattleToast(null);
-
     if (sharedRoom) {
-      if (sharedRoom.role !== 'host') {
-        setMessage(locale === 'ko' ? '방장만 새 게임을 시작할 수 있습니다.' : 'Only the host can reset the game.');
-        return;
-      }
-      void sendSharedMessage({
-        type: 'reset_room',
-        roomId: sharedRoom.roomId,
-        participantId: sharedRoom.participantId,
-        difficulty: nextDifficulty,
-      });
+      if (sharedRoom.snapshot?.solved) void roomAction('rematch');
+      else void roomAction('reset_room', { difficulty: nextDifficulty });
       return;
     }
+
+    localCompletedUnitsRef.current.clear();
+    completionSavedRef.current = false;
+    setActiveDebuff(null);
+    setBattleToast(null);
 
     const nextPuzzle = generatePuzzle(nextDifficulty);
     setDifficulty(nextDifficulty);
@@ -1878,6 +2133,9 @@ export default function SudokuGame() {
   // Keyboard navigation
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Leave typing (room id, nickname) and browser shortcuts alone.
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if ((e.target as HTMLElement | null)?.closest?.('input, textarea, select')) return;
       const key = e.key.toLowerCase();
       if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) {
         e.preventDefault();
@@ -1922,7 +2180,7 @@ export default function SudokuGame() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [selected, board, puzzle, notes, noteMode, solved, items, sharedMatchGateActive, activeDebuff]);
+  });
 
   // Sharing
   async function handleShare() {
@@ -1955,7 +2213,7 @@ export default function SudokuGame() {
 
   const isAiDefeat = gameMode === 'vs_ai' && sharedCompletionSummary?.completedBy === 'ai-rival-alphadoku';
   const isSharedDefeat = Boolean(
-    sharedRoom && sharedCompletionSummary && sharedCompletionSummary.completedBy !== sharedRoom.participantId
+    sharedRoom && sharedRoom.role !== 'spectator' && sharedCompletionSummary && sharedCompletionSummary.completedBy !== sharedRoom.participantId
   );
   const isDefeated = Boolean(solved && (isAiDefeat || isSharedDefeat));
 
@@ -1982,6 +2240,8 @@ export default function SudokuGame() {
 
   return (
     <div className={styles.container} data-theme={theme}>
+      <League ko={locale === 'ko'} solo={gameMode === 'solo'} solved={solved} onPremium={setPremium}
+        giveHint={()=>setItems(current=>({...current, hint:current.hint+1}))} />
       {/* Mobile-First Segmented Tab Navigation: Play vs Battle vs Daily vs Records */}
       <div className={styles.tabNav} role="tablist">
         <button
@@ -2006,7 +2266,7 @@ export default function SudokuGame() {
         >
           <SwordIcon size={16} color="currentColor" />
           <span>{locale === 'ko' ? '배틀' : 'Battle'}</span>
-          {(gameMode !== 'solo' || sharedRoomIsActive) && (
+          {(gameMode === 'vs_ai' || sharedRoomIsActive) && (
             <span className={styles.tabLiveBadge}>LIVE</span>
           )}
         </button>
@@ -2135,6 +2395,7 @@ export default function SudokuGame() {
                     setActivePanel('play');
                     flashToast(locale === 'ko' ? '알파도쿠 AI와의 대결을 리셋했습니다.' : 'Reset AI Rival match.');
                   }}
+                  onQuickMatch={quickMatch}
                   onCreateRoom={() => {
                     const id = `room-${Math.random().toString(36).slice(2, 9)}`;
                     setRoomInput(id);
@@ -2152,17 +2413,15 @@ export default function SudokuGame() {
                   }}
                   onCopyInviteLink={async () => {
                     if (sharedRoom) {
-                      const officialOrigin =
-                        typeof window !== 'undefined' &&
-                        (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-                          ? window.location.origin
-                          : 'https://sudoku.krazyeom.com';
+                      const officialOrigin = window.location.origin;
                       const inviteUrl = `${officialOrigin}/?room=${encodeURIComponent(sharedRoom.roomId)}`;
                       await copyTextToClipboard(inviteUrl);
                       flashToast(locale === 'ko' ? '초대 링크를 복사했습니다!' : 'Copied Invite Link!');
                     }
                   }}
-                  onDisconnectRoom={disconnectSharedRoom}
+                  onDisconnectRoom={() => {
+                    if (confirmLeaveDuel()) disconnectSharedRoom();
+                  }}
                   onGoToBoard={() => {
                     setActivePanel('play');
                     if (typeof window !== 'undefined') {
@@ -2229,6 +2488,7 @@ export default function SudokuGame() {
                   setActivePanel('play');
                   flashToast(locale === 'ko' ? '알파도쿠 AI와의 대결을 리셋했습니다.' : 'Reset AI Rival match.');
                 }}
+                onQuickMatch={quickMatch}
                 onCreateRoom={() => {
                   const id = `room-${Math.random().toString(36).slice(2, 9)}`;
                   setRoomInput(id);
@@ -2246,17 +2506,15 @@ export default function SudokuGame() {
                 }}
                 onCopyInviteLink={async () => {
                   if (sharedRoom) {
-                    const officialOrigin =
-                      typeof window !== 'undefined' &&
-                      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-                        ? window.location.origin
-                        : 'https://sudoku.krazyeom.com';
+                    const officialOrigin = window.location.origin;
                     const inviteUrl = `${officialOrigin}/?room=${encodeURIComponent(sharedRoom.roomId)}`;
                     await copyTextToClipboard(inviteUrl);
                     flashToast(locale === 'ko' ? '초대 링크를 복사했습니다!' : 'Copied Invite Link!');
                   }
                 }}
-                onDisconnectRoom={disconnectSharedRoom}
+                onDisconnectRoom={() => {
+                    if (confirmLeaveDuel()) disconnectSharedRoom();
+                  }}
                 onGoToBoard={() => {
                   setActivePanel('play');
                   if (typeof window !== 'undefined') {
@@ -2271,13 +2529,14 @@ export default function SudokuGame() {
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <strong style={{ color: 'var(--text-primary, #ffffff)', fontSize: '0.88rem', letterSpacing: '0.02em', textTransform: 'uppercase' }}>
-                  {locale === 'ko' ? '오늘의 데일리 챌린지' : 'Daily Sudoku Quest'}
+                  {locale === 'ko' ? '오늘의 스도쿠' : 'Daily Sudoku Quest'}
                 </strong>
                 <span style={{ fontSize: '0.72rem', color: '#38bdf8', fontWeight: 800 }}>
                   {getTodayDateString()}
                 </span>
               </div>
 
+              <DailyReminder ko={locale === 'ko'} />
               {/* Daily Streak Banner */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 16px', background: 'linear-gradient(135deg, rgba(245, 158, 11, 0.15) 0%, rgba(217, 119, 6, 0.05) 100%)', border: '1px solid rgba(245, 158, 11, 0.3)', borderRadius: '14px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
@@ -2416,6 +2675,17 @@ export default function SudokuGame() {
             </div>
           )}
 
+          {sharedRoom?.snapshot && sharedMatchIsPlaying && (
+            <DuelHud
+              snapshot={sharedRoom.snapshot}
+              participantId={sharedRoom.participantId}
+              clockOffset={clockOffsetRef.current}
+              locale={locale}
+              emotes={emotes}
+              onRematch={() => void roomAction('rematch')}
+            />
+          )}
+
           <SudokuBoard
             board={board}
             notes={notes}
@@ -2431,6 +2701,7 @@ export default function SudokuGame() {
             isAiWinner={isAiDefeat}
             isDefeated={isDefeated}
             defeatWinnerName={defeatWinnerName}
+            defeatByForfeit={isSharedDefeat && sharedCompletionSummary?.finishReason !== 'solved'}
             onRetry={() => resetGame(difficulty)}
             onShowDetails={() => setShowCompleteModal(true)}
             sharedMatchGateActive={sharedMatchGateActive}
@@ -2444,7 +2715,7 @@ export default function SudokuGame() {
           <SudokuKeypad
             board={board}
             noteMode={noteMode}
-            disabled={sharedMatchGateActive || !selected || solved || activeDebuff?.type === 'freeze' || Date.now() < mistakeCooldownUntil}
+            disabled={sharedMatchGateActive || isSpectator || !selected || solved || activeDebuff?.type === 'freeze' || Date.now() < mistakeCooldownUntil}
             scrambleActive={activeDebuff?.type === 'scramble'}
             hideRemainingCounts={difficulty === 'hard' || battleMode === 'hard'}
             locale={locale}
@@ -2454,6 +2725,17 @@ export default function SudokuGame() {
             onUndoClick={handleUndo}
             canUndo={history.length > 0 && !sharedRoomIsActive}
           />
+
+          {sharedRoom?.snapshot && (
+            <DuelActions
+              snapshot={sharedRoom.snapshot}
+              locale={locale}
+              onSkill={(skill: SkillId) => void roomAction('skill', { skill })}
+              onEmote={(emote) => void postSharedMessage({
+                type: 'emote', roomId: sharedRoom.roomId, participantId: sharedRoom.participantId, emote,
+              })}
+            />
+          )}
         </div>
       </div>
 
@@ -2484,6 +2766,7 @@ export default function SudokuGame() {
         onShare={() => void handleShare()}
       />
 
+      {premium === false && <AdBanner />}
       {/* Theme Studio Modal */}
       <ThemeSelector
         isOpen={isThemeSelectorOpen}

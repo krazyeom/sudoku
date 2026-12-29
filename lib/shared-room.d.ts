@@ -22,7 +22,27 @@ export type CompletedUnit = {
   key: string;
 };
 
+export type SkillId = 'shield' | 'ink' | 'scramble' | 'freeze';
+export type FinishReason = 'solved' | 'forfeit' | 'disconnect';
+
+export type DuelPlayer = {
+  id: string;
+  role: RoomRole;
+  connected: boolean;
+  wins: number;
+  shield: number;
+  filled: number;
+  wantsRematch: boolean;
+  forfeitAt: number | null;
+  name?: string;
+  avatar?: string;
+};
+
 export type RoomAttack = {
+  /** Set for online duels; AI attacks have none. */
+  id?: number;
+  targetId?: string;
+  blocked?: boolean;
   attackerId: string;
   attackerRole: RoomRole;
   debuffType: DebuffType;
@@ -35,6 +55,13 @@ export type RoomAttack = {
 };
 
 export type SharedRoomSnapshot = {
+  quickMatch?: boolean;
+  seq: number;
+  serverNow: number;
+  finishReason: FinishReason | null;
+  fillableCells: number;
+  self: { energy: number; shield: number } | null;
+  players: DuelPlayer[];
   roomId: string;
   difficulty: Difficulty;
   clueCount: number;
@@ -112,6 +139,17 @@ export declare function applyRoomMove(room: SharedRoomState, participantId: stri
   completedByRole?: RoomRole | null;
   completedElapsedSeconds?: number | null;
   completedUnits?: CompletedUnit[];
+  combo: number;
+  correct: boolean | null;
   attack?: RoomAttack | null;
 };
 export declare function buildViewerSnapshot(room: SharedRoomState, participantId?: string | null): SharedRoomSnapshot;
+export declare function touchParticipant(room: SharedRoomState, participantId: string): boolean;
+export declare function leaveRoom(room: SharedRoomState, participantId: string): void;
+export declare function tickRoom(room: SharedRoomState, now?: number): boolean;
+export declare function isMatchLive(room: SharedRoomState): boolean;
+export declare function requestRematch(room: SharedRoomState, participantId: string): void;
+export declare function applySkill(room: SharedRoomState, participantId: string, skill: SkillId): RoomAttack | null;
+export declare function maskId(room: SharedRoomState, viewerId: string | null, id: string | null): string | null;
+export declare function maskAttack(room: SharedRoomState, viewerId: string | null, attack: RoomAttack | null): RoomAttack | null;
+export declare function maskSnapshot(room: SharedRoomState, viewerId: string | null, snapshot: SharedRoomSnapshot): SharedRoomSnapshot;

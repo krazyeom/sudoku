@@ -2,10 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyRoomMove,
+  applySkill,
   buildViewerSnapshot,
   createRoomState,
+  disconnectParticipant,
+  leaveRoom,
+  maskSnapshot,
   registerParticipant,
+  requestRematch,
   setBattleMode,
+  tickRoom,
 } from '../lib/shared-room.js';
 
 const puzzle = [
@@ -241,38 +247,134 @@ test('setBattleMode correctly updates room state and snapshot', () => {
   assert.equal(room.battleMode, 'off');
 });
 
-test('combo of 3 or more generates a blitz attack in battle mode', () => {
-  const customPuzzle = solution.map((r) => r.slice());
-  customPuzzle[4][4] = null;
-  customPuzzle[4][5] = null;
-  customPuzzle[5][4] = null;
-  const room = createRoomState({
-    roomId: 'room-combo-test',
-    difficulty: 'medium',
-    puzzle: customPuzzle,
-    solution,
-    hostId: 'host-token',
-    battleMode: 'normal',
-  });
-  registerParticipant(room, 'host-token');
-  registerParticipant(room, 'guest-token');
+// Cells far enough apart that filling them completes no row, column or box.
+const openCells = (room) => {
+  const cells = [];
+  room.puzzle.forEach((row, r) => row.forEach((cell, c) => { if (cell === null) cells.push([r, c]); }));
+  return cells;
+};
 
+function startDuel(options = {}) {
+  const room = createRoomState({ roomId: `duel-${Math.random()}`, difficulty: 'medium', puzzle, solution, hostId: 'host-token', ...options });
+  registerParticipant(room, 'guest-token');
   room.phase = 'playing';
   room.startedAt = new Date().toISOString();
-  room.countdownEndsAt = room.startedAt;
+  return room;
+}
 
-  // Move with combo 3
-  const moveResult = applyRoomMove(room, 'host-token', {
-    row: 4,
-    col: 4,
-    value: solution[4][4],
-    combo: 3,
+const play = (room, id, [row, col], extra = {}) => applyRoomMove(room, id, { row, col, value: solution[row][col], ...extra });
+
+test('combo is counted by the server and strikes at 3, not on every hit', () => {
+  const room = startDuel();
+  const [a, b, c, d] = [[0, 2], [2, 0], [3, 1], [4, 2]];
+  assert.equal(play(room, 'host-token', a).attack, null);
+  assert.equal(play(room, 'host-token', b).combo, 2);
+  const strike = play(room, 'host-token', c);
+  assert.equal(strike.attack.debuffType, 'mist');
+  assert.ok(strike.attack.labelKo.includes('3연속'));
+  assert.equal(play(room, 'host-token', d).attack, null);
+});
+
+test('forged combos, wrong digits and refills earn nothing', () => {
+  const room = startDuel({ battleMode: 'hard' });
+  const wrong = applyRoomMove(room, 'host-token', { row: 0, col: 2, value: 1, combo: 9 });
+  assert.equal(wrong.attack, null);
+  assert.equal(wrong.correct, null, 'medium does not reveal mistakes');
+  for (let i = 0; i < 6; i += 1) {
+    applyRoomMove(room, 'host-token', { row: 0, col: 2, value: null });
+    assert.ok(play(room, 'host-token', [0, 2]).combo <= 1);
+  }
+});
+
+test('shield blocks one attack and is used up', () => {
+  const room = startDuel();
+  room.players.set('host-token', { energy: 6, shield: 0, combo: 0, lastCorrectAt: 0, correctCells: new Set(), freezeUntil: 0 });
+  const first = applySkill(room, 'host-token', 'ink');
+  const second = applySkill(room, 'host-token', 'ink');
+  assert.equal(first.blocked, true);
+  assert.equal(second.blocked, false);
+  assert.equal(second.targetId, 'guest-token');
+  assert.ok(second.id > first.id);
+  assert.equal(buildViewerSnapshot(room, 'host-token').self.energy, 2);
+  assert.throws(() => applySkill(room, 'host-token', 'freeze'), /energy/);
+  assert.throws(() => applySkill(room, 'host-token', 'constructor'), /Unknown skill/);
+});
+
+test('freeze cannot be chained', () => {
+  const room = startDuel();
+  buildViewerSnapshot(room, 'host-token');
+  room.players.get('guest-token').shield = 0;
+  room.players.get('host-token').energy = 6;
+  assert.equal(applySkill(room, 'host-token', 'freeze').debuffType, 'freeze');
+  room.players.get('host-token').energy = 6;
+  assert.throws(() => applySkill(room, 'host-token', 'freeze'), /immune/);
+  assert.equal(room.players.get('host-token').energy, 6);
+});
+
+test('energy charges on completed units, with a bonus when far behind', () => {
+  const room = startDuel();
+  buildViewerSnapshot(room, 'host-token');
+  const row0 = openCells(room).filter(([r]) => r === 0);
+  row0.forEach((cell) => { room.players.get('host-token').lastCorrectAt = 0; play(room, 'host-token', cell); });
+  assert.equal(room.players.get('host-token').energy, 3);
+
+  openCells(room).filter(([r]) => r >= 4).slice(0, 20).forEach(([row, col]) => {
+    applyRoomMove(room, 'host-token', { row, col, value: solution[row][col] % 9 + 1 });
   });
+  row0.forEach((cell) => { buildViewerSnapshot(room, 'guest-token'); room.players.get('guest-token').lastCorrectAt = 0; play(room, 'guest-token', cell); });
+  assert.equal(room.players.get('guest-token').energy, 4);
+});
 
-  assert.ok(moveResult.attack);
-  assert.equal(moveResult.attack.attackerId, 'host-token');
-  assert.equal(moveResult.attack.debuffType, 'mist');
-  assert.ok(moveResult.attack.labelKo.includes('3연속'));
+test('leaving a live duel forfeits it and frees the seat', () => {
+  const room = startDuel();
+  leaveRoom(room, 'host-token');
+  assert.equal(room.solved, true);
+  assert.equal(room.completedBy, 'guest-token');
+  assert.equal(room.finishReason, 'forfeit');
+  assert.equal(room.participants.get('guest-token').role, 'host');
+  assert.equal(registerParticipant(room, 'third-token').role, 'guest');
+});
+
+test('a dropped player loses after the grace period, unless both dropped', () => {
+  const room = startDuel();
+  disconnectParticipant(room, 'guest-token');
+  assert.equal(tickRoom(room, Date.now() + 59000), false);
+  assert.equal(room.solved, false);
+  disconnectParticipant(room, 'host-token');
+  tickRoom(room, Date.now() + 120000);
+  assert.equal(room.solved, false);
+  registerParticipant(room, 'host-token');
+  assert.equal(tickRoom(room, Date.now() + 61000), true);
+  assert.equal(room.completedBy, 'host-token');
+  assert.equal(room.finishReason, 'disconnect');
+});
+
+test('rematch needs both players and keeps the series score', () => {
+  const room = startDuel();
+  assert.throws(() => requestRematch(room, 'host-token'), /in progress/);
+  openCells(room).forEach((cell) => play(room, 'host-token', cell));
+  assert.equal(room.solved, true);
+  requestRematch(room, 'guest-token');
+  assert.equal(room.solved, true);
+  assert.equal(buildViewerSnapshot(room, 'host-token').players.find((p) => p.id === 'guest-token').wantsRematch, true);
+  requestRematch(room, 'host-token');
+  assert.equal(room.phase, 'countdown');
+  assert.equal(room.solved, false);
+  assert.equal(room.lastAttack, null);
+  assert.equal(buildViewerSnapshot(room, 'host-token').players.find((p) => p.id === 'host-token').wins, 1);
+  leaveRoom(room, 'guest-token');
+});
+
+test('live snapshots hide the solution and other players\' ids', () => {
+  const room = startDuel();
+  play(room, 'host-token', [0, 2]);
+  applySkill(room, 'host-token', 'ink');
+  const view = maskSnapshot(room, 'guest-token', buildViewerSnapshot(room, 'guest-token'));
+  assert.equal(view.solution, null);
+  assert.ok(!JSON.stringify(view).includes('host-token'));
+  assert.ok(view.participants.some((p) => p.id === 'guest-token'));
+  leaveRoom(room, 'guest-token');
+  assert.ok(buildViewerSnapshot(room, 'host-token').solution);
 });
 
 test('1:1 match starts 5-second countdown when second player joins', () => {

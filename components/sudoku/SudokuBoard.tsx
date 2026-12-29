@@ -29,6 +29,7 @@ interface SudokuBoardProps {
   isAiWinner?: boolean;
   isDefeated?: boolean;
   defeatWinnerName?: string;
+  defeatByForfeit?: boolean;
   onRetry?: () => void;
   onShowDetails?: () => void;
   sharedMatchGateActive: boolean;
@@ -128,6 +129,7 @@ export const SudokuBoard: React.FC<SudokuBoardProps> = ({
   isAiWinner = false,
   isDefeated = false,
   defeatWinnerName,
+  defeatByForfeit = false,
   onRetry,
   onShowDetails,
   sharedMatchGateActive,
@@ -324,6 +326,7 @@ export const SudokuBoard: React.FC<SudokuBoardProps> = ({
             <DefeatOverlay
               locale={locale}
               winnerName={defeatWinnerName}
+              byForfeit={defeatByForfeit}
               onRetry={onRetry}
               onShowDetails={onShowDetails}
             />

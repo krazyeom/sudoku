@@ -107,7 +107,9 @@ export const CompletionModal: React.FC<CompletionModalProps> = ({
         </h3>
 
         <p className={styles.modalSubtitle}>
-          {isShared
+          {isShared && userWon && sharedCompletionSummary?.finishReason && sharedCompletionSummary.finishReason !== 'solved'
+            ? (locale === 'ko' ? '상대가 대결을 포기하여 승리했습니다!' : 'Your rival gave up the match. You win!')
+            : isShared
             ? userWon
               ? locale === 'ko'
                 ? `${roleSubjectKo} 퍼즐을 먼저 풀어 승리를 거머쥐었습니다!`

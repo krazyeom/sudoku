@@ -7,6 +7,7 @@ import type {
   DebuffType,
   RoomAttack,
   CompletedUnit,
+  FinishReason,
 } from '@/lib/shared-room';
 
 export type { Difficulty, Grid, BattleMode, DebuffType, RoomAttack, CompletedUnit, RoomRole };
@@ -232,6 +233,7 @@ export type SharedCompletionSummary = {
   completedAt: string;
   completedBy: string | null;
   completedByRole: RoomRole | null;
+  finishReason?: FinishReason | null;
 };
 
 export type SharedRoomState = {

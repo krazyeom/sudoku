@@ -34,7 +34,7 @@
 
 @media (max-width: 1024px) {
   .layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 16px;
   }
 
@@ -111,6 +111,11 @@
   white-space: nowrap;
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
+}
+
+@media (max-width: 480px) {
+  .tabBtn { padding: 0 3px; gap: 3px; font-size: .78rem; }
+  .tabBtn .tabLiveBadge { display: none; }
 }
 
 .tabBtn:hover {
@@ -2454,5 +2459,4 @@
     transform: scale(1.15);
   }
 }
-
 

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'battle-sudoku-cache-v2';
+const CACHE_NAME = 'battle-sudoku-cache-v3';
 const PRECACHE_ASSETS = ['/manifest.json', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -17,7 +17,7 @@ self.addEventListener('activate', (event) => {
       .then((keys) =>
         Promise.all(
           keys.map((key) => {
-            if (key !== CACHE_NAME) {
+            if (key.startsWith('battle-sudoku-cache-') && key !== CACHE_NAME) {
               return caches.delete(key);
             }
           })
@@ -32,7 +32,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
 
   // Skip WebSocket and non-GET requests
-  if (request.method !== 'GET' || url.protocol.startsWith('ws')) {
+  if (request.method !== 'GET' || url.origin !== self.location.origin || url.searchParams.has('purchase')) {
     return;
   }
 
@@ -67,7 +67,7 @@ self.addEventListener('fetch', (event) => {
           return networkResponse;
         })
         .catch(() => {
-          return caches.match('/') || caches.match(request);
+          return caches.match(request).then(hit => hit || caches.match('/'));
         })
     );
     return;
@@ -87,4 +87,17 @@ self.addEventListener('fetch', (event) => {
       })
       .catch(() => caches.match(request))
   );
+});
+
+self.addEventListener('push', event => {
+  const ko = event.data?.json().language !== 'en';
+  event.waitUntil(self.registration.showNotification(ko ? '오늘의 스도쿠' : 'Daily Sudoku', {
+    body: ko ? '오늘의 퍼즐이 준비됐어요. 지금 도전해 보세요!' : 'Your daily puzzle is ready. Play now!',
+    icon: '/icon-192.png', tag: 'daily-sudoku',
+  }));
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil(self.clients.openWindow('/?daily=1'));
 });

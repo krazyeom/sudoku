@@ -59,7 +59,9 @@ export function summarizeBattle(snapshot: SharedRoomSnapshot, participantId: str
 }
 
 export function makeClientId(prefix = 'p'): string {
-  return `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
+  // Acts as the player's credential in a room, so it must not be guessable.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return `${prefix}-${Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')}`;
 }
 
 export const DIFFICULTIES: Array<{

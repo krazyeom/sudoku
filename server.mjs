@@ -1,16 +1,27 @@
+import { openLeague } from './lib/league.mjs';
+import { reminders } from './lib/reminders.mjs';
+import { commerce } from './lib/commerce.mjs';
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import next from 'next';
-import wsPkg from 'ws';
-const { Server: WebSocketServer } = wsPkg;
+import { WebSocketServer } from 'ws';
 import {
   applyRoomMove,
+  applySkill,
   buildViewerSnapshot,
   createRoomState,
   disconnectParticipant,
+  isMatchLive,
+  leaveRoom,
+  maskAttack,
+  maskId,
+  maskSnapshot,
   registerParticipant,
+  requestRematch,
   resetRoom,
   setBattleMode,
+  tickRoom,
+  touchParticipant,
 } from './lib/shared-room.js';
 
 const dev = process.env.NODE_ENV !== 'production';
@@ -21,20 +32,46 @@ const handle = app.getRequestHandler();
 const rooms = new Map();
 const socketState = new Map();
 
+function findMatch(difficulty, battleMode, participantId, account) {
+  const tier = league.tier(account);
+  for (const room of rooms.values()) {
+    if (!room.quickMatch || room.phase !== 'lobby' || room.difficulty !== difficulty ||
+        room.battleMode !== battleMode || room.participants.size !== 1) continue;
+    const [host] = room.participants.values();
+    const opponent = room.accounts.get(host.id);
+    if (opponent === account || league.tier(opponent) !== tier) continue;
+    if (host.connected && host.id !== participantId && Date.now() - Date.parse(host.lastSeenAt) < 15000) return room;
+  }
+}
+
+setInterval(() => {
+  const cutoff = Date.now() - 30 * 60_000;
+  for (const [id, room] of rooms) {
+    if (![...room.participants.values()].some(p => Date.parse(p.lastSeenAt ?? p.joinedAt) > cutoff)) rooms.delete(id);
+  }
+}, 60_000).unref();
+
 function send(socket, payload) {
   if (socket.readyState !== 1) return;
   socket.send(JSON.stringify(payload));
 }
 
-function broadcast(roomId, payload) {
+// The payload is built per viewer because other players' ids are secret.
+function broadcast(room, build) {
   for (const [socket, state] of socketState.entries()) {
-    if (state.roomId !== roomId) continue;
-    send(socket, payload);
+    if (state.roomId === room.roomId) send(socket, build(state.participantId));
   }
 }
 
 function snapshotFor(room, participantId) {
-  return buildViewerSnapshot(room, participantId);
+  const snapshot = buildViewerSnapshot(room, participantId);
+  if (room.quickMatch) {
+    for (const player of snapshot.players) {
+      const profile = league.player(room.accounts.get(player.id));
+      if (profile) Object.assign(player, { name: profile.name, avatar: profile.avatar });
+    }
+  }
+  return { ...maskSnapshot(room, participantId, snapshot), quickMatch: !!room.quickMatch };
 }
 
 function normalizeDifficulty(value) {
@@ -54,20 +91,131 @@ function attachSocket(socket, roomId, participantId) {
 }
 
 function syncRoom(room) {
-  for (const [socket, state] of socketState.entries()) {
-    if (state.roomId !== room.roomId) continue;
-    send(socket, {
-      type: 'room_snapshot',
-      snapshot: snapshotFor(room, state.participantId),
-    });
-  }
+  broadcast(room, (viewerId) => ({ type: 'room_snapshot', snapshot: snapshotFor(room, viewerId) }));
 }
 
 await app.prepare();
+const league = openLeague(process.env.LEAGUE_DB || 'league.sqlite');
+const shop = commerce(league);
+const dailyPush = reminders(process.env.PUSH_DB || 'reminders.sqlite');
+setInterval(() => dailyPush.tick().catch(console.error), 20000).unref();
+
+function authorize(room, participantId, req) {
+  if (!room?.quickMatch) return;
+  const owner = room.accounts.get(participantId);
+  if (!owner || owner !== league.identify(req)) throw new Error('Quick match is private');
+}
+
+function score(room) {
+  if (!room.quickMatch || !room.solved || room.scored) return;
+  room.scored = true;
+  const winner = room.accounts.get(room.completedBy);
+  const loser = [...room.accounts.values()].find(id => id !== winner);
+  try {
+    league.settle(winner, loser, room.battleMode);
+  } catch (error) {
+    console.error('league settle failed', error);
+  }
+}
+
+function hasOtherSocket(socket, roomId, participantId) {
+  for (const [other, state] of socketState) {
+    if (other !== socket && other.readyState === 1 && state.roomId === roomId && state.participantId === participantId) return true;
+  }
+  return false;
+}
+
+function leave(room, participantId) {
+  if (!room.participants.has(participantId)) return;
+  leaveRoom(room, participantId);
+  score(room);
+  room.accounts?.delete(participantId);
+  for (const [socket, state] of socketState) {
+    if (state.roomId === room.roomId && state.participantId === participantId) {
+      socketState.set(socket, { roomId: null, participantId: null });
+    }
+  }
+  if (room.participants.size === 0) rooms.delete(room.roomId);
+  else syncRoom(room);
+}
+
+const lastEmoteAt = new WeakMap();
+
+// Every in-room action, shared by HTTP and WebSocket so both follow the same rules.
+function performAction(room, participantId, message) {
+  const participant = room.participants.get(participantId);
+  if (!participant) throw new Error('Unknown participant');
+  touchParticipant(room, participantId);
+  const announce = (attack) => {
+    if (attack) broadcast(room, (viewerId) => ({ type: 'battle_attack', attack: maskAttack(room, viewerId, attack) }));
+  };
+  const requireSetup = () => {
+    if (participant.role !== 'host') throw new Error('Host only');
+    if (room.quickMatch) throw new Error('Ranked rules are fixed');
+    if (room.phase === 'countdown' || isMatchLive(room)) throw new Error('Match in progress');
+  };
+  let result;
+
+  switch (message.type) {
+    case 'move': {
+      const event = applyRoomMove(room, participantId, { row: message.row, col: message.col, value: message.value });
+      score(room);
+      announce(event.attack);
+      // Only the player who moved gets the event: it contains the digit they entered.
+      result = { type: 'room_event', event: {
+        ...event,
+        completedBy: maskId(room, participantId, event.completedBy),
+        attack: maskAttack(room, participantId, event.attack),
+      } };
+      break;
+    }
+    case 'skill':
+      announce(applySkill(room, participantId, message.skill));
+      result = { type: 'skill_used' };
+      break;
+    case 'emote': {
+      if (participant.role === 'spectator' || !Number.isInteger(message.emote) || message.emote < 0 || message.emote > 5) throw new Error('Invalid emote');
+      if (Date.now() - (lastEmoteAt.get(participant) ?? 0) < 1500) throw new Error('Too fast');
+      lastEmoteAt.set(participant, Date.now());
+      broadcast(room, (viewerId) => ({ type: 'emote', from: maskId(room, viewerId, participantId), emote: message.emote }));
+      return { type: 'emote_sent' };
+    }
+    case 'rematch':
+      requestRematch(room, participantId);
+      if (!room.solved) room.scored = false;
+      result = { type: 'rematch_requested' };
+      break;
+    case 'set_battle_mode':
+      requireSetup();
+      setBattleMode(room, normalizeBattleMode(message.battleMode));
+      result = { type: 'battle_mode_changed', battleMode: room.battleMode };
+      break;
+    case 'reset_room':
+      requireSetup();
+      resetRoom(room, { difficulty: normalizeDifficulty(message.difficulty) });
+      result = { type: 'room_reset' };
+      break;
+    default:
+      throw new Error(`Unknown message type: ${message.type}`);
+  }
+  syncRoom(room);
+  return result;
+}
+
+setInterval(() => {
+  for (const room of rooms.values()) {
+    if (!tickRoom(room)) continue;
+    score(room);
+    syncRoom(room);
+  }
+}, 1000).unref();
 
 async function readJsonBody(req) {
   const chunks = [];
+  let size = 0;
   for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 8192) throw new Error("Request too large");
     chunks.push(chunk);
   }
   const text = Buffer.concat(chunks).toString('utf8');
@@ -79,17 +227,44 @@ function sendJson(res, statusCode, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function touchParticipant(room, participantId) {
-  if (!participantId) return;
-  const participant = room.participants.get(participantId);
-  if (!participant) return;
-  participant.connected = true;
-  participant.lastSeenAt = new Date().toISOString();
-}
-
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+  const publisher = process.env.NEXT_PUBLIC_ADSENSE_CLIENT;
+  if (url.pathname === '/ads.txt' && /^ca-pub-\d{16}$/.test(publisher ?? '')) {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end(`google.com, ${publisher.slice(3)}, DIRECT, f08c47fec0942fa0\n`);
+    return;
+  }
+  if (url.pathname === '/api/reminders') {
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method === 'GET') return sendJson(res, 200, { publicKey:dailyPush.publicKey });
+    if (req.method !== 'POST' || req.headers['content-type'] !== 'application/json') return sendJson(res,405,{});
+    try {
+      return sendJson(res,200,dailyPush.configure(await readJsonBody(req)));
+    } catch { return sendJson(res,400,{error:'Invalid subscription'}); }
+  }
+  if (url.pathname === '/api/league' || url.pathname === '/api/stripe') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    try {
+      if (url.pathname === '/api/stripe') {
+        await shop.webhook(req);
+        return sendJson(res, 200, { received:true });
+      }
+      if (req.method !== 'GET' && (req.method !== 'POST' || req.headers['content-type'] !== 'application/json')) throw new Error('Invalid request');
+      const body = req.method === 'POST' ? await readJsonBody(req) : {};
+      const id = league.identify(req, res);
+      if (body.action === 'claim') league.claim(id);
+      if (body.action === 'spend' && !league.spend(id)) throw new Error('No hints');
+      if (body.action === 'profile') league.customize(id, body.name, body.avatar);
+      if (body.action === 'checkout') return sendJson(res, 200, { url:await shop.checkout(id) });
+      if (body.action === 'verify') await shop.verify(id, body.session);
+      return sendJson(res, 200, { ...league.view(id), checkout:shop.enabled });
+    } catch (error) {
+      return sendJson(res, 400, {error:'Request failed'});
+    }
+  }
   if (url.pathname === '/api/shared-room') {
+    res.setHeader('Cache-Control', 'private, no-store');
     try {
       if (req.method === 'GET') {
         const roomId = url.searchParams.get('roomId')?.trim() ?? '';
@@ -99,13 +274,13 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 404, { type: 'error', message: 'Room not found' });
           return;
         }
-        touchParticipant(room, participantId);
+        authorize(room, participantId, req);
+        if (touchParticipant(room, participantId)) syncRoom(room);
         sendJson(res, 200, {
           type: 'room_snapshot',
           roomId: room.roomId,
           participantId,
           snapshot: snapshotFor(room, participantId),
-          lastAttack: room.lastAttack ?? null,
         });
         return;
       }
@@ -113,12 +288,28 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST') {
         const message = await readJsonBody(req);
         const action = message?.type;
-        if (action === 'create_room') {
+        if (action !== 'create_room' && action !== 'quick_match') authorize(getRoom(message.roomId?.trim()), message.participantId?.trim(), req);
+        if (action === 'create_room' || action === 'quick_match') {
           const difficulty = normalizeDifficulty(message.difficulty);
           const battleMode = normalizeBattleMode(message.battleMode);
           const roomId = typeof message.roomId === 'string' && message.roomId.trim() ? message.roomId.trim() : randomUUID();
           const participantId = typeof message.participantId === 'string' && message.participantId.trim() ? message.participantId.trim() : randomUUID();
+          const account = action === 'quick_match' ? league.identify(req, res) : null;
+          if (account) {
+            const match = findMatch(difficulty, battleMode, participantId, account);
+            if (match) {
+              match.accounts.set(participantId, account);
+              registerParticipant(match, participantId);
+              touchParticipant(match, participantId);
+              syncRoom(match);
+              sendJson(res, 200, { type: 'room_joined', roomId: match.roomId, participantId, snapshot: snapshotFor(match, participantId) });
+              return;
+            }
+          }
+          if (rooms.has(roomId)) throw new Error('Room already exists');
           const room = createRoomState({ roomId, difficulty, hostId: participantId, battleMode });
+          room.quickMatch = Boolean(account);
+          if (account) room.accounts = new Map([[participantId, account]]);
           room.onStateChange = () => syncRoom(room);
           touchParticipant(room, participantId);
           rooms.set(room.roomId, room);
@@ -131,24 +322,6 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
-        if (action === 'set_battle_mode') {
-          const roomId = typeof message.roomId === 'string' && message.roomId.trim() ? message.roomId.trim() : '';
-          const participantId = typeof message.participantId === 'string' && message.participantId.trim() ? message.participantId.trim() : '';
-          const room = roomId ? getRoom(roomId) : null;
-          if (!room) throw new Error('Not in a room');
-          touchParticipant(room, participantId);
-          const participant = room.participants.get(participantId);
-          if (!participant || participant.role !== 'host') throw new Error('Only the host can change battle mode');
-          setBattleMode(room, normalizeBattleMode(message.battleMode));
-          syncRoom(room);
-          sendJson(res, 200, {
-            type: 'battle_mode_changed',
-            battleMode: room.battleMode,
-            snapshot: snapshotFor(room, participantId),
-          });
-          return;
-        }
-
         if (action === 'join_room') {
           const roomId = typeof message.roomId === 'string' && message.roomId.trim() ? message.roomId.trim() : '';
           const room = getRoom(roomId);
@@ -156,6 +329,7 @@ const server = http.createServer(async (req, res) => {
           const participantId = typeof message.participantId === 'string' && message.participantId.trim() ? message.participantId.trim() : randomUUID();
           const participant = registerParticipant(room, participantId);
           touchParticipant(room, participant.id);
+          syncRoom(room);
           sendJson(res, 200, {
             type: 'room_joined',
             roomId: room.roomId,
@@ -180,65 +354,20 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
-        if (action === 'move') {
-          const roomId = typeof message.roomId === 'string' && message.roomId.trim() ? message.roomId.trim() : '';
-          const participantId = typeof message.participantId === 'string' && message.participantId.trim() ? message.participantId.trim() : '';
-          const room = roomId ? getRoom(roomId) : null;
-          if (!room) throw new Error('Not in a room');
-          touchParticipant(room, participantId);
-          const event = applyRoomMove(room, participantId, {
-            row: message.row,
-            col: message.col,
-            value: message.value,
-            combo: typeof message.combo === 'number' ? message.combo : 0,
-          });
-          if (event.attack) {
-            broadcast(room.roomId, {
-              type: 'battle_attack',
-              attack: event.attack,
-            });
-          }
-          syncRoom(room);
-          sendJson(res, 200, {
-            type: 'room_event',
-            event,
-            roomId: room.roomId,
-            participantId,
-            snapshot: snapshotFor(room, participantId),
-          });
-          return;
-        }
-
-        if (action === 'reset_room') {
-          const roomId = typeof message.roomId === 'string' && message.roomId.trim() ? message.roomId.trim() : '';
-          const participantId = typeof message.participantId === 'string' && message.participantId.trim() ? message.participantId.trim() : '';
-          const room = roomId ? getRoom(roomId) : null;
-          if (!room) throw new Error('Not in a room');
-          touchParticipant(room, participantId);
-          const participant = room.participants.get(participantId);
-          if (!participant || participant.role !== 'host') throw new Error('Only the host can reset the room');
-          resetRoom(room, { difficulty: normalizeDifficulty(message.difficulty) });
-          sendJson(res, 200, {
-            type: 'room_reset',
-            roomId: room.roomId,
-            participantId,
-            snapshot: snapshotFor(room, participantId),
-          });
-          return;
-        }
+        const roomId = typeof message.roomId === 'string' ? message.roomId.trim() : '';
+        const participantId = typeof message.participantId === 'string' ? message.participantId.trim() : '';
+        const room = roomId ? getRoom(roomId) : null;
 
         if (action === 'leave_room') {
-          const roomId = typeof message.roomId === 'string' && message.roomId.trim() ? message.roomId.trim() : '';
-          const participantId = typeof message.participantId === 'string' && message.participantId.trim() ? message.participantId.trim() : '';
-          const room = roomId ? getRoom(roomId) : null;
-          if (room && participantId) {
-            disconnectParticipant(room, participantId);
-          }
+          if (room) leave(room, participantId);
           sendJson(res, 200, { type: 'left_room', roomId, participantId });
           return;
         }
 
-        throw new Error(`Unknown message type: ${action}`);
+        if (!room) throw new Error('Room not found');
+        const result = performAction(room, participantId, message);
+        sendJson(res, 200, { ...result, roomId, participantId, snapshot: snapshotFor(room, participantId) });
+        return;
       }
 
       sendJson(res, 405, { type: 'error', message: 'Method not allowed' });
@@ -250,10 +379,26 @@ const server = http.createServer(async (req, res) => {
   handle(req, res);
 });
 
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 8192 });
+
+// Protocol-level pings are answered by the browser even when a background tab's timers are throttled.
+const alive = new WeakSet();
+setInterval(() => {
+  for (const socket of wss.clients) {
+    if (!alive.has(socket)) { socket.terminate(); continue; }
+    alive.delete(socket);
+    socket.ping();
+  }
+}, 6000).unref();
 
 wss.on('connection', (socket, request) => {
-  console.log('ws connection', request.url);
+  alive.add(socket);
+  socket.on('pong', () => {
+    alive.add(socket);
+    const { roomId, participantId } = socketState.get(socket) ?? {};
+    const room = getRoom(roomId);
+    if (room && touchParticipant(room, participantId)) syncRoom(room);
+  });
   socketState.set(socket, { roomId: null, participantId: null });
 
   socket.on('error', (error) => {
@@ -291,6 +436,7 @@ wss.on('connection', (socket, request) => {
         const roomId = typeof message.roomId === 'string' && message.roomId.trim() ? message.roomId.trim() : randomUUID();
         const participantId =
           typeof message.participantId === 'string' && message.participantId.trim() ? message.participantId.trim() : randomUUID();
+        if (rooms.has(roomId)) throw new Error('Room already exists');
         const room = createRoomState({ roomId, difficulty, hostId: participantId, battleMode });
         room.onStateChange = () => syncRoom(room);
         rooms.set(room.roomId, room);
@@ -304,26 +450,13 @@ wss.on('connection', (socket, request) => {
         return;
       }
 
-      if (message.type === 'set_battle_mode') {
-        const room = current.roomId ? getRoom(current.roomId) : null;
-        if (!room) throw new Error('Not in a room');
-        const participant = room.participants.get(current.participantId);
-        if (!participant || participant.role !== 'host') throw new Error('Only the host can change battle mode');
-        setBattleMode(room, normalizeBattleMode(message.battleMode));
-        syncRoom(room);
-        broadcast(room.roomId, {
-          type: 'battle_mode_changed',
-          battleMode: room.battleMode,
-        });
-        return;
-      }
-
       if (message.type === 'join_room') {
         const roomId = typeof message.roomId === 'string' && message.roomId.trim() ? message.roomId.trim() : '';
         const room = getRoom(roomId);
         if (!room) throw new Error('Room not found');
         const participantId =
           typeof message.participantId === 'string' && message.participantId.trim() ? message.participantId.trim() : randomUUID();
+        authorize(room, participantId, request);
         const participant = registerParticipant(room, participantId);
         touchParticipant(room, participant.id);
         attachSocket(socket, room.roomId, participant.id);
@@ -333,12 +466,6 @@ wss.on('connection', (socket, request) => {
           participantId: participant.id,
           snapshot: snapshotFor(room, participant.id),
         });
-        if (room.lastAttack && room.lastAttack.attackerId !== participant.id && Date.now() - room.lastAttack.timestamp < 12000) {
-          send(socket, {
-            type: 'battle_attack',
-            attack: room.lastAttack,
-          });
-        }
         syncRoom(room);
         return;
       }
@@ -353,53 +480,15 @@ wss.on('connection', (socket, request) => {
         return;
       }
 
-      if (message.type === 'move') {
-        const room = current.roomId ? getRoom(current.roomId) : null;
-        if (!room) throw new Error('Not in a room');
-        const event = applyRoomMove(room, current.participantId, {
-          row: message.row,
-          col: message.col,
-          value: message.value,
-          combo: typeof message.combo === 'number' ? message.combo : 0,
-        });
-        if (event.attack) {
-          broadcast(room.roomId, {
-            type: 'battle_attack',
-            attack: event.attack,
-          });
-        }
-        broadcast(room.roomId, {
-          type: 'room_event',
-          event,
-          snapshot: snapshotFor(room, current.participantId),
-        });
-        syncRoom(room);
-        return;
-      }
-
-      if (message.type === 'reset_room') {
-        const room = current.roomId ? getRoom(current.roomId) : null;
-        if (!room) throw new Error('Not in a room');
-        const participant = room.participants.get(current.participantId);
-        if (!participant || participant.role !== 'host') throw new Error('Only the host can reset the room');
-        resetRoom(room, { difficulty: normalizeDifficulty(message.difficulty) });
-        syncRoom(room);
-        broadcast(room.roomId, { type: 'room_reset', snapshot: snapshotFor(room, current.participantId) });
-        return;
-      }
-
+      const room = current.roomId ? getRoom(current.roomId) : null;
       if (message.type === 'leave_room') {
-        const room = current.roomId ? getRoom(current.roomId) : null;
-        if (room && current.participantId) {
-          disconnectParticipant(room, current.participantId);
-          syncRoom(room);
-        }
+        if (room) leave(room, current.participantId);
         socketState.set(socket, { roomId: null, participantId: null });
         send(socket, { type: 'left_room' });
         return;
       }
-
-      throw new Error(`Unknown message type: ${message.type}`);
+      if (!room) throw new Error('Not in a room');
+      send(socket, performAction(room, current.participantId, message));
     } catch (error) {
       send(socket, { type: 'error', message: error instanceof Error ? error.message : 'Unknown error' });
     }
@@ -409,7 +498,8 @@ wss.on('connection', (socket, request) => {
     const current = socketState.get(socket);
     if (current?.roomId && current.participantId) {
       const room = getRoom(current.roomId);
-      if (room) {
+      // A reconnecting client may already have a newer socket open.
+      if (room && !hasOtherSocket(socket, current.roomId, current.participantId)) {
         disconnectParticipant(room, current.participantId);
         syncRoom(room);
       }

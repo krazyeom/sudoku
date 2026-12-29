@@ -13,9 +13,14 @@
     "pm2:restart": "bash scripts/restart.sh"
   },
   "dependencies": {
-    "next": "13.5.11",
+    "@types/google-publisher-tag": "^1.20261109.1",
+    "libsql": "^0.5.29",
+    "next": "^15.5.31",
     "react": "18.2.0",
-    "react-dom": "18.2.0"
+    "react-dom": "18.2.0",
+    "stripe": "^23.3.0",
+    "web-push": "^4.0.0",
+    "ws": "^8.21.0"
   },
   "devDependencies": {
     "@types/node": "^20.14.15",
