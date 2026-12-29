@@ -1,4 +1,4 @@
-const CACHE_NAME = 'battle-sudoku-cache-v3';
+const CACHE_NAME = 'battle-sudoku-cache-v4';
 const PRECACHE_ASSETS = ['/manifest.json', '/icon.svg'];
 
 self.addEventListener('install', (event) => {
@@ -93,7 +93,7 @@ self.addEventListener('push', event => {
   const ko = event.data?.json().language !== 'en';
   event.waitUntil(self.registration.showNotification(ko ? '오늘의 스도쿠' : 'Daily Sudoku', {
     body: ko ? '오늘의 퍼즐이 준비됐어요. 지금 도전해 보세요!' : 'Your daily puzzle is ready. Play now!',
-    icon: '/icon-192.png', tag: 'daily-sudoku',
+    icon: '/icon-192.png', badge: '/badge-96.png', tag: 'daily-sudoku',
   }));
 });
 

@@ -5,6 +5,7 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import next from 'next';
 import { WebSocketServer } from 'ws';
+import { canMatch, findPairs } from './lib/matchmaking.js';
 import {
   applyRoomMove,
   applySkill,
@@ -32,15 +33,46 @@ const handle = app.getRequestHandler();
 const rooms = new Map();
 const socketState = new Map();
 
-function findMatch(difficulty, battleMode, participantId, account) {
-  const tier = league.tier(account);
+// Room ids that were merged into another room, so clients still using the old id keep working.
+const movedRooms = new Map();
+const MATCH_IDLE_MS = 15_000;
+
+// The matchmaking entry for a ranked room with one player looking for an opponent, or null.
+function searchEntry(room) {
+  if (!room.quickMatch || room.phase !== 'lobby' || room.participants.size !== 1) {
+    room.waitingSince = null;
+    return null;
+  }
+  room.waitingSince ??= Date.now();
+  const [player] = room.participants.values();
+  if (!player.connected || Date.now() - Date.parse(player.lastSeenAt) >= MATCH_IDLE_MS) return null;
+  const account = room.accounts.get(player.id);
+  return { room, playerId: player.id, account, tier: league.tier(account), battleMode: room.battleMode, difficulty: room.difficulty, since: room.waitingSince };
+}
+
+function seatPlayer(room, participantId, account) {
+  room.accounts.set(participantId, account);
+  registerParticipant(room, participantId);
+  touchParticipant(room, participantId);
+  syncRoom(room);
+}
+
+function matchWaitingPlayers() {
   for (const room of rooms.values()) {
-    if (!room.quickMatch || room.phase !== 'lobby' || room.difficulty !== difficulty ||
-        room.battleMode !== battleMode || room.participants.size !== 1) continue;
-    const [host] = room.participants.values();
-    const opponent = room.accounts.get(host.id);
-    if (opponent === account || league.tier(opponent) !== tier) continue;
-    if (host.connected && host.id !== participantId && Date.now() - Date.parse(host.lastSeenAt) < 15000) return room;
+    if (!room.quickMatch || room.phase !== 'lobby' || room.participants.size < 2) continue;
+    // An opponent who vanished before the start must not block the player who is still here.
+    for (const player of [...room.participants.values()]) {
+      if (room.participants.size > 1 && !player.connected && Date.now() - Date.parse(player.lastSeenAt) >= MATCH_IDLE_MS) leave(room, player.id);
+    }
+  }
+  const waiting = [...rooms.values()].map(searchEntry).filter(Boolean);
+  for (const [host, guest] of findPairs(waiting)) {
+    rooms.delete(guest.room.roomId);
+    movedRooms.set(guest.room.roomId, host.room.roomId);
+    for (const [socket, state] of socketState) {
+      if (state.roomId === guest.room.roomId) attachSocket(socket, host.room.roomId, state.participantId);
+    }
+    seatPlayer(host.room, guest.playerId, guest.account);
   }
 }
 
@@ -49,6 +81,7 @@ setInterval(() => {
   for (const [id, room] of rooms) {
     if (![...room.participants.values()].some(p => Date.parse(p.lastSeenAt ?? p.joinedAt) > cutoff)) rooms.delete(id);
   }
+  for (const id of movedRooms.keys()) if (!getRoom(id)) movedRooms.delete(id);
 }, 60_000).unref();
 
 function send(socket, payload) {
@@ -71,7 +104,8 @@ function snapshotFor(room, participantId) {
       if (profile) Object.assign(player, { name: profile.name, avatar: profile.avatar });
     }
   }
-  return { ...maskSnapshot(room, participantId, snapshot), quickMatch: !!room.quickMatch };
+  searchEntry(room);
+  return { ...maskSnapshot(room, participantId, snapshot), quickMatch: !!room.quickMatch, waitingSince: room.waitingSince ?? null };
 }
 
 function normalizeDifficulty(value) {
@@ -83,7 +117,9 @@ function normalizeBattleMode(value) {
 }
 
 function getRoom(roomId) {
-  return rooms.get(roomId) ?? null;
+  let id = roomId;
+  while (movedRooms.has(id)) id = movedRooms.get(id);
+  return rooms.get(id) ?? null;
 }
 
 function attachSocket(socket, roomId, participantId) {
@@ -208,6 +244,7 @@ setInterval(() => {
     score(room);
     syncRoom(room);
   }
+  matchWaitingPlayers();
 }, 1000).unref();
 
 async function readJsonBody(req) {
@@ -296,17 +333,15 @@ const server = http.createServer(async (req, res) => {
           const participantId = typeof message.participantId === 'string' && message.participantId.trim() ? message.participantId.trim() : randomUUID();
           const account = action === 'quick_match' ? league.identify(req, res) : null;
           if (account) {
-            const match = findMatch(difficulty, battleMode, participantId, account);
+            const newcomer = { account, tier: league.tier(account), battleMode, difficulty, since: Date.now() };
+            const match = [...rooms.values()].map(searchEntry).find((entry) => entry && canMatch(entry, newcomer))?.room;
             if (match) {
-              match.accounts.set(participantId, account);
-              registerParticipant(match, participantId);
-              touchParticipant(match, participantId);
-              syncRoom(match);
+              seatPlayer(match, participantId, account);
               sendJson(res, 200, { type: 'room_joined', roomId: match.roomId, participantId, snapshot: snapshotFor(match, participantId) });
               return;
             }
           }
-          if (rooms.has(roomId)) throw new Error('Room already exists');
+          if (getRoom(roomId)) throw new Error('Room already exists');
           const room = createRoomState({ roomId, difficulty, hostId: participantId, battleMode });
           room.quickMatch = Boolean(account);
           if (account) room.accounts = new Map([[participantId, account]]);
@@ -436,7 +471,7 @@ wss.on('connection', (socket, request) => {
         const roomId = typeof message.roomId === 'string' && message.roomId.trim() ? message.roomId.trim() : randomUUID();
         const participantId =
           typeof message.participantId === 'string' && message.participantId.trim() ? message.participantId.trim() : randomUUID();
-        if (rooms.has(roomId)) throw new Error('Room already exists');
+        if (getRoom(roomId)) throw new Error('Room already exists');
         const room = createRoomState({ roomId, difficulty, hostId: participantId, battleMode });
         room.onStateChange = () => syncRoom(room);
         rooms.set(room.roomId, room);

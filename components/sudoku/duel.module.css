@@ -106,3 +106,20 @@
   .bubble { animation-timing-function: steps(1); }
   .fill { transition: none; }
 }
+
+.search {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  background: var(--bg-tertiary, #161a24);
+  border: 1px solid var(--border-subtle, #232b3e);
+  border-radius: 10px;
+  color: var(--text-secondary, #a1a1ab);
+  font-size: 0.78rem;
+}
+.search small { color: var(--text-muted, #94a3b8); font-size: 0.7rem; }
+.searchTop { display: flex; justify-content: space-between; color: var(--text-primary, #fff); font-variant-numeric: tabular-nums; }
+.searchSteps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+.searchSteps i { height: 4px; border-radius: 2px; background: var(--border-subtle, #232b3e); transition: background 0.3s ease; }
+.searchSteps i[data-on='true'] { background: var(--accent-primary, #38bdf8); }

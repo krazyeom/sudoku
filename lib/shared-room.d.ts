@@ -56,6 +56,8 @@ export type RoomAttack = {
 
 export type SharedRoomSnapshot = {
   quickMatch?: boolean;
+  /** Server time (ms) when the lone ranked player started searching. */
+  waitingSince?: number | null;
   seq: number;
   serverNow: number;
   finishReason: FinishReason | null;

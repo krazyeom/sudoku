@@ -14,6 +14,7 @@ import {
   TimerIcon,
   PlayIcon,
 } from './Icons';
+import { MatchSearchStatus } from './MatchSearchStatus';
 import { triggerHaptic } from '@/lib/haptics';
 
 interface BattlePanelProps {
@@ -771,6 +772,8 @@ export const BattlePanel: React.FC<BattlePanelProps> = ({
                 </div>
               </div>
 
+              {sharedRoom.snapshot && <MatchSearchStatus snapshot={sharedRoom.snapshot} locale={locale} />}
+
               {/* Duel Progress & Minimap */}
               {battleSummary && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -853,7 +856,7 @@ export const BattlePanel: React.FC<BattlePanelProps> = ({
               >
                 {locale === 'ko' ? '빠른 매칭 · 1대1' : 'Quick match · 1v1'}
               </button>
-              <small>{locale === 'ko' ? '같은 티어, 난이도와 배틀 설정의 상대를 찾습니다.' : 'Find a player with the same tier, difficulty and battle settings.'}</small>
+              <small>{locale === 'ko' ? '같은 조건의 상대부터 찾고, 기다리는 동안 범위를 넓힙니다.' : 'Starts with identical settings and widens the search while you wait.'}</small>
               <button
                 type="button"
                 className={styles.btnSecondary}

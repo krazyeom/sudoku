@@ -7,7 +7,7 @@ export default function HomePage() {
     <main className={styles.page}>
       <header className={styles.header}>
         <div className={styles.brandRow}>
-          <SudokuDuelLogo size="md" />
+          <SudokuDuelLogo />
           <span className={styles.versionTag}>v2.0</span>
         </div>
 

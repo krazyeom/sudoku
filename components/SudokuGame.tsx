@@ -182,6 +182,8 @@ export default function SudokuGame() {
   const lastSnapshotSeqRef = useRef<number>(0);
   const roundKeyRef = useRef<string>('');
   const clockOffsetRef = useRef<number>(0);
+  // What the player asked for; a widened quick match may use the opponent's settings instead.
+  const matchPreferenceRef = useRef<{ difficulty: Difficulty; battleMode: BattleMode } | null>(null);
   const celebratedRef = useRef(false);
   const [emotes, setEmotes] = useState<LiveEmote[]>([]);
   // Moves shown locally but not yet confirmed; snapshots must not wipe them.
@@ -958,6 +960,17 @@ export default function SudokuGame() {
           : current
     );
 
+    const wanted = matchPreferenceRef.current;
+    if (wanted && snapshot.quickMatch && snapshot.phase === 'countdown' &&
+        (wanted.difficulty !== snapshot.difficulty || wanted.battleMode !== snapshot.battleMode) &&
+        sharedRoomRef.current?.snapshot?.phase !== 'countdown') {
+      const level = { easy: ['쉬움', 'Easy'], medium: ['보통', 'Medium'], hard: ['어려움', 'Hard'] }[snapshot.difficulty][locale === 'ko' ? 0 : 1];
+      const mode = { hard: ['상', 'Hard'], normal: ['중', 'Normal'], easy: ['하', 'Easy'], off: ['OFF', 'Off'] }[snapshot.battleMode][locale === 'ko' ? 0 : 1];
+      flashToast(locale === 'ko'
+        ? `상대의 설정으로 대결합니다: 난이도 ${level}, 배틀 강도 ${mode}`
+        : `Playing with your rival's settings: ${level}, battle ${mode}`);
+    }
+
     if (snapshot.phase === 'countdown') {
       setMessage(
         locale === 'ko'
@@ -1172,6 +1185,7 @@ export default function SudokuGame() {
   const connectionVersion = useRef(0);
 
   function quickMatch() {
+    matchPreferenceRef.current = { difficulty, battleMode };
     connectSharedRoom(`room-${Math.random().toString(36).slice(2, 9)}`, difficulty, 'host', battleMode, true);
   }
 
@@ -1237,6 +1251,8 @@ export default function SudokuGame() {
     sharedRoomRef.current = null;
     resetSharedSession();
     clearRoomFromUrl();
+    if (matchPreferenceRef.current) setBattleModeState(matchPreferenceRef.current.battleMode);
+    matchPreferenceRef.current = null;
     return restoreLocalGame();
   }
 

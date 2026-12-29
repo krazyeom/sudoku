@@ -1,58 +1,19 @@
 import React from 'react';
 import styles from './SudokuDuelLogo.module.css';
-import { CROSSWORD_TILES, type CrosswordTile } from './logoData';
 
-export { CROSSWORD_TILES, type CrosswordTile };
+// One 3×3 sudoku box whose diagonals form the X of a duel: blue is you, coral is your rival.
+// Keep in step with scripts/generate-icons.mjs, which draws the same mark for the app icons.
+const CELLS = ['self', 'empty', 'rival', 'empty', 'center', 'empty', 'rival', 'empty', 'self'] as const;
 
-interface SudokuDuelLogoProps {
-  size?: 'sm' | 'md' | 'lg';
-  showSubtitle?: boolean;
-  className?: string;
-}
-
-export const SudokuDuelLogo: React.FC<SudokuDuelLogoProps> = ({
-  size = 'md',
-  showSubtitle = true,
-  className = '',
-}) => {
+export default function SudokuDuelLogo() {
   return (
-    <div className={`${styles.logoContainer} ${styles[size]} ${className}`} aria-label="SUDOKU DUEL Logo">
-      {/* 4x6 Crossword Tile Matrix */}
-      <div className={styles.gridMatrix} role="img" aria-label="SUDOKU DUEL crossword logo">
-        {CROSSWORD_TILES.map((tile) => {
-          const typeClass =
-            tile.type === 'intersection'
-              ? styles.tileIntersection
-              : tile.type === 'duel'
-              ? styles.tileDuel
-              : styles.tileSudoku;
-
-          return (
-            <div
-              key={`${tile.row}-${tile.col}-${tile.char}`}
-              className={`${styles.tile} ${typeClass}`}
-              style={{ gridRow: tile.row, gridColumn: tile.col }}
-              title={tile.type === 'intersection' ? 'Intersection: SUDOKU × DUEL' : undefined}
-            >
-              <span>{tile.char}</span>
-              {tile.type === 'intersection' && <span className={styles.nexusGlow} aria-hidden="true" />}
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Brand Identity Text */}
-      {showSubtitle && (
-        <div className={styles.brandLabels}>
-          <div className={styles.brandTitleRow}>
-            <span className={styles.brandTitle}>SUDOKU</span>
-            <span className={styles.brandTitleAccent}>DUEL</span>
-          </div>
-          <span className={styles.brandTagline}>1v1 Tactical Battle Arena</span>
-        </div>
-      )}
+    <div className={styles.logo}>
+      <svg className={styles.mark} viewBox="0 0 56 56" aria-hidden="true">
+        {CELLS.map((kind, index) => (
+          <rect key={index} className={styles[kind]} x={(index % 3) * 20} y={Math.floor(index / 3) * 20} width="16" height="16" rx="4" />
+        ))}
+      </svg>
+      <span className={styles.wordmark}>Sudoku <span>Duel</span></span>
     </div>
   );
-};
-
-export default SudokuDuelLogo;
+}

@@ -13,11 +13,18 @@ export const metadata: Metadata = {
     description: '1v1 실시간 대결과 다채로운 방해 기믹, 오프라인 모드를 완벽 지원하는 차세대 배틀 스도쿠',
     url: 'https://sudoku.krazyeom.com',
     siteName: 'Sudoku Duel',
+    type: 'website',
+    locale: 'ko_KR',
+    images: [{ url: '/og-image.png', width: 1200, height: 630, alt: 'Sudoku Duel' }],
   },
+  twitter: { card: 'summary_large_image', images: ['/og-image.png'] },
   manifest: '/manifest.json',
   icons: {
-    icon: '/icon.svg',
-    apple: '/icon-192.png',
+    icon: [
+      { url: '/favicon.ico', sizes: '16x16 32x32 48x48' },
+      { url: '/icon.svg', type: 'image/svg+xml' },
+    ],
+    apple: '/apple-touch-icon.png',
   },
   appleWebApp: {
     capable: true,
@@ -28,8 +35,8 @@ export const metadata: Metadata = {
 
 export const viewport = {
   themeColor: [
-    { media: '(prefers-color-scheme: dark)', color: '#09090b' },
-    { media: '(prefers-color-scheme: light)', color: '#09090b' },
+    { media: '(prefers-color-scheme: dark)', color: '#0e1118' },
+    { media: '(prefers-color-scheme: light)', color: '#0e1118' },
   ],
   width: 'device-width',
   initialScale: 1,
