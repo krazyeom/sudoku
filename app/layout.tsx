@@ -28,7 +28,8 @@ export const metadata: Metadata = {
   },
   appleWebApp: {
     capable: true,
-    statusBarStyle: 'black-translucent',
+    // Not 'black-translucent': iOS 26+ frosts whatever is drawn behind the status bar.
+    statusBarStyle: 'black',
     title: '배틀 스도쿠',
   },
 };

@@ -16,6 +16,13 @@
   }
 }
 
+/* iOS home-screen app: the system frost reaches a little below the status bar, so start lower. */
+@supports (-webkit-touch-callout: none) {
+  @media (display-mode: standalone) {
+    .page { padding-top: calc(28px + var(--safe-top)); }
+  }
+}
+
 .header {
   width: 100%;
   min-height: 44px;
